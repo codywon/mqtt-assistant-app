@@ -12,8 +12,6 @@ import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.Network
-import android.net.NetworkCapabilities
-import android.net.NetworkRequest
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
@@ -36,10 +34,14 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.nio.ByteBuffer
+import java.nio.charset.CharacterCodingException
+import java.nio.charset.CodingErrorAction
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * 生产级 Android MQTT 前台保活服务：
@@ -51,10 +53,34 @@ import java.util.UUID
 class MqttBackgroundService : Service() {
 
     private val serviceScope = CoroutineScope(Dispatchers.IO + Job())
+    private val storage by lazy { MqttStorageRepository(applicationContext) }
+    private val lockSync = Any()
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var heartbeatJob: Job? = null
     private var screenReceiver: BroadcastReceiver? = null
+
+    private fun decodeMqttPayload(bytes: ByteArray): Pair<String, Boolean> {
+        if (bytes.isEmpty()) return "" to false
+        return try {
+            val decoded = Charsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+                .decode(ByteBuffer.wrap(bytes))
+                .toString()
+            val hasBinaryControlChar = decoded.any { ch ->
+                val code = ch.code
+                (code < 0x20 && ch != '\t' && ch != '\n' && ch != '\r') || code == 0x7F
+            }
+            if (hasBinaryControlChar) {
+                bytes.joinToString(" ") { "%02X".format(it) } to true
+            } else {
+                decoded to false
+            }
+        } catch (_: CharacterCodingException) {
+            bytes.joinToString(" ") { "%02X".format(it) } to true
+        }
+    }
 
     private val backgroundMessageListener: (String, Int, ByteArray, Boolean) -> Unit = { topic, qos, payloadBytes, retain ->
         serviceScope.launch(Dispatchers.IO) {
@@ -66,7 +92,6 @@ class MqttBackgroundService : Service() {
                     return@launch
                 }
 
-                val storage = MqttStorageRepository(applicationContext)
                 val subs = storage.loadSubscriptions().filter { it.isEnabled }
                 val cleanTopic = topic.trim()
                 val matchingSub = subs.firstOrNull { MqttTopicUtil.matchesMqttTopic(it.topic.trim(), cleanTopic) }
@@ -76,17 +101,13 @@ class MqttBackgroundService : Service() {
                     return@launch
                 }
 
-                totalPacketCount++
+                val currentSeq = _totalPacketCount.incrementAndGet()
                 latestMessageTopic = topic
                 refreshNotification()
 
                 // 后台无 UI 独立运行时，由服务代为自动将报文存入 MemoryPacketStore 并触发自动导出
                 val timeStr = SimpleDateFormat("HH:mm:ss.SSS", Locale.getDefault()).format(Date())
-                val payloadString = try {
-                    String(payloadBytes, Charsets.UTF_8)
-                } catch (e: Exception) {
-                    payloadBytes.joinToString(" ") { "%02X".format(it) }
-                }
+                val (payloadString, _) = decodeMqttPayload(payloadBytes)
 
                 val dotColor = matchingSub?.dotColorHex ?: 0xFF10B981
                 val cat = matchingSub?.name?.ifBlank { null } ?: topic.substringBefore('/')
@@ -95,7 +116,7 @@ class MqttBackgroundService : Service() {
                     id = UUID.randomUUID().toString(),
                     topic = topic,
                     qos = qos,
-                    packetSeq = "#%04d".format(totalPacketCount),
+                    packetSeq = "#%04d".format(currentSeq),
                     timestamp = timeStr,
                     payload = payloadString,
                     devInfo = "SUB · ${payloadBytes.size}B" + if (retain) " · Retain" else "",
@@ -107,15 +128,20 @@ class MqttBackgroundService : Service() {
                 com.example.data.MemoryPacketStore.addPacket(packet, bufferTh)
 
                 if (storage.loadAutoExportExcel()) {
+                    val activeBrokerId = storage.loadActiveBrokerId()
+                    val activeClientId = storage.loadBrokerProfiles()
+                        .find { it.id == activeBrokerId }
+                        ?.clientId
+                        .orEmpty()
                     AutoExportHelper.checkAndExportFromMemory(
                         context = applicationContext,
                         bufferThreshold = bufferTh,
-                        clientId = ""
+                        clientId = activeClientId
                     ) { exportedCount, _ ->
                         updateNotification(
                             context = applicationContext,
                             brokerHost = currentBrokerHost,
-                            count = totalPacketCount,
+                            count = _totalPacketCount.get(),
                             latestTopic = "已自动归档 $exportedCount 条报文至 Download 目录"
                         )
                     }
@@ -133,15 +159,26 @@ class MqttBackgroundService : Service() {
         const val ACTION_START = "com.example.service.ACTION_START"
         const val ACTION_STOP = "com.example.service.ACTION_STOP"
         const val ACTION_UPDATE_STATS = "com.example.service.ACTION_UPDATE_STATS"
+        const val ACTION_SYNC_LOCKS = "com.example.service.ACTION_SYNC_LOCKS"
         const val EXTRA_BROKER = "EXTRA_BROKER"
         const val EXTRA_COUNT = "EXTRA_COUNT"
         const val EXTRA_TOPIC = "EXTRA_TOPIC"
 
+        @Volatile
         var isRunning: Boolean = false
             private set
 
+        @Volatile
         private var currentBrokerHost: String = ""
-        private var totalPacketCount: Long = 0L
+
+        private val _totalPacketCount = AtomicLong(0L)
+        private var totalPacketCount: Long
+            get() = _totalPacketCount.get()
+            set(value) {
+                _totalPacketCount.set(value)
+            }
+
+        @Volatile
         private var latestMessageTopic: String? = null
 
         fun formatCount(count: Long): String {
@@ -205,17 +242,21 @@ class MqttBackgroundService : Service() {
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
 
-            val title = if (currentBrokerHost.isNotBlank()) {
-                "MQTT 助手 · $currentBrokerHost"
+            val hostSnapshot = currentBrokerHost
+            val topicSnapshot = latestMessageTopic
+            val countSnapshot = _totalPacketCount.get()
+
+            val title = if (hostSnapshot.isNotBlank()) {
+                "MQTT 助手 · $hostSnapshot"
             } else {
                 "MQTT 助手"
             }
 
-            val contentText = if (!latestMessageTopic.isNullOrBlank()) {
-                val countText = formatCount(totalPacketCount)
-                "$countText · 主题：$latestMessageTopic"
-            } else if (totalPacketCount > 0) {
-                val countText = formatCount(totalPacketCount)
+            val contentText = if (!topicSnapshot.isNullOrBlank()) {
+                val countText = formatCount(countSnapshot)
+                "$countText · 主题：$topicSnapshot"
+            } else if (countSnapshot > 0) {
+                val countText = formatCount(countSnapshot)
                 "$countText · 运行正常"
             } else {
                 "● 连接正常 · 等待报文推送"
@@ -280,13 +321,26 @@ class MqttBackgroundService : Service() {
 
         fun stopKeepAlive(context: Context) {
             try {
-                val intent = Intent(context, MqttBackgroundService::class.java).apply {
-                    action = ACTION_STOP
-                }
-                context.stopService(intent)
+                context.stopService(Intent(context, MqttBackgroundService::class.java))
                 Log.d(TAG, "Requested stopKeepAlive")
+            } catch (_: Exception) {
+            }
+        }
+
+        fun syncWakeLockPolicy(context: Context) {
+            if (!isRunning) return
+            try {
+                val intent = Intent(context, MqttBackgroundService::class.java).apply {
+                    action = ACTION_SYNC_LOCKS
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
+                Log.d(TAG, "Requested syncWakeLockPolicy")
             } catch (e: Exception) {
-                Log.e(TAG, "Failed to stop keep alive service", e)
+                Log.w(TAG, "Failed to sync wake lock policy", e)
             }
         }
 
@@ -306,7 +360,8 @@ class MqttBackgroundService : Service() {
             // 2. 冷启动无 lastConfig（如系统开机或应用被杀自启动）：直接从本地存储加载激活 Broker 独立建连
             return withContext(Dispatchers.IO) {
                 try {
-                    val storage = MqttStorageRepository(context)
+                    val appContext = context.applicationContext ?: context
+                    val storage = MqttStorageRepository(appContext)
                     val profiles = storage.loadBrokerProfiles()
                     val activeId = storage.loadActiveBrokerId()
                     val activeBroker = profiles.find { it.id == activeId } ?: profiles.firstOrNull()
@@ -363,7 +418,11 @@ class MqttBackgroundService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
+            isRunning = false
             AlarmPulseReceiver.cancelPulse(this)
+            try {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } catch (_: Exception) {}
             stopSelf()
             return START_NOT_STICKY
         }
@@ -371,14 +430,23 @@ class MqttBackgroundService : Service() {
         // 核心铁律：无论任何动作拉起服务，在 onStartCommand 第一行必须无条件完成 startForeground 绑定！
         // 彻底根除因任何 action 分支提前 return 导致系统 5 秒倒计时超时
         // 爆出 ForegroundServiceDidNotStartInTimeException 强杀闪退！
-        val startForegroundSuccess = startForegroundSafely()
-        if (!startForegroundSuccess) {
-            Log.e(TAG, "Failed to start foreground safely, stopping service to prevent system kill")
-            stopSelf()
+        if (!promoteToForeground()) {
+            Log.e(TAG, "Failed to promote service to foreground, stopping service to prevent system kill")
+            isRunning = false
             return START_NOT_STICKY
         }
 
         isRunning = true
+
+        if (intent?.action == ACTION_SYNC_LOCKS) {
+            if (storage.loadWakeLock()) {
+                acquireWakeAndWifiLocks()
+            } else {
+                releaseWakeAndWifiLocks()
+            }
+            return START_STICKY
+        }
+
         acquireWakeAndWifiLocks()
 
         val host = intent?.getStringExtra(EXTRA_BROKER)
@@ -399,66 +467,125 @@ class MqttBackgroundService : Service() {
         return START_STICKY
     }
 
+    override fun onTimeout(startId: Int) {
+        handleForegroundTimeout(startId)
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        handleForegroundTimeout(startId, fgsType)
+    }
+
+    private fun handleForegroundTimeout(startId: Int, fgsType: Int? = null) {
+        Log.w(TAG, "Foreground service timeout reached (startId=$startId, fgsType=$fgsType), stopping foreground service")
+        isRunning = false
+        try {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } catch (_: Exception) {}
+        stopSelf(startId)
+    }
+
     /**
-     * 具备双重降级容灾的生产级 startForeground：
-     * 1. 优先尝试带 FOREGROUND_SERVICE_TYPE_DATA_SYNC 声明启动；
-     * 2. 若在 Android 14+ 遇到类型限制抛出异常，自动降级为兼容普通前台服务模式；
-     * 3. 若彻底被系统限制，返回 false 以便调用 stopSelf()，杜绝 5 秒超时强杀闪退。
+     * 具备双重降级容灾的生产级前台晋升：
+     * 1. Android 14+ (API 34+) 优先使用 FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING，失败时降级至 SPECIAL_USE；
+     * 2. Android 13 及以下直接调用兼容模式 startForeground；
+     * 3. 若所有尝试均被系统拒绝，立即调用 stopSelf() 杜绝 5 秒超时触发 ForegroundServiceDidNotStartInTimeException。
      */
-    private fun startForegroundSafely(): Boolean {
+    private fun promoteToForeground(): Boolean {
         createNotificationChannel(this)
         val notification = buildForegroundNotification(this)
-        return try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                try {
-                    startForeground(
-                        NOTIFICATION_ID,
-                        notification,
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-                    )
-                    true
-                } catch (e: Exception) {
-                    Log.w(TAG, "Failed startForeground with dataSync type, attempting compatibility fallback", e)
-                    startForeground(NOTIFICATION_ID, notification)
-                    true
-                }
-            } else {
-                startForeground(NOTIFICATION_ID, notification)
-                true
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            try {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING
+                )
+                return true
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed startForeground with remoteMessaging type, falling back to specialUse", e)
             }
+            return try {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                )
+                true
+            } catch (e: Exception) {
+                Log.e(TAG, "Fatal: Unable to startForeground with remoteMessaging or specialUse", e)
+                stopSelf()
+                false
+            }
+        }
+        return try {
+            startForeground(NOTIFICATION_ID, notification)
+            true
         } catch (e: Exception) {
-            Log.e(TAG, "Fatal: Unable to startForeground under any mode", e)
+            Log.e(TAG, "Fatal: Unable to startForeground under legacy mode", e)
+            stopSelf()
             false
         }
     }
 
     private fun acquireWakeAndWifiLocks() {
-        try {
-            if (wakeLock == null) {
-                val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
-                wakeLock = powerManager.newWakeLock(
-                    PowerManager.PARTIAL_WAKE_LOCK,
-                    "MqttAssistant:KeepAliveLock"
-                ).apply {
-                    setReferenceCounted(false)
-                    acquire(24 * 60 * 60 * 1000L) // 24小时长期保活
+        if (!storage.loadWakeLock()) {
+            releaseWakeAndWifiLocks()
+            return
+        }
+        synchronized(lockSync) {
+            try {
+                if (wakeLock == null) {
+                    val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
+                    wakeLock = powerManager.newWakeLock(
+                        PowerManager.PARTIAL_WAKE_LOCK,
+                        "MqttAssistant:KeepAliveLock"
+                    ).apply {
+                        setReferenceCounted(false)
+                    }
                 }
-                Log.d(TAG, "Acquired PARTIAL_WAKE_LOCK")
-            }
+                wakeLock?.let {
+                    if (!it.isHeld) {
+                        it.acquire(24 * 60 * 60 * 1000L) // 24小时长期保活
+                        Log.d(TAG, "Acquired PARTIAL_WAKE_LOCK")
+                    }
+                }
 
-            if (wifiLock == null) {
-                val wifiManager = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-                wifiLock = wifiManager?.createWifiLock(
-                    WifiManager.WIFI_MODE_FULL_HIGH_PERF,
-                    "MqttAssistant:WifiKeepAliveLock"
-                )?.apply {
-                    setReferenceCounted(false)
-                    acquire()
+                if (wifiLock == null) {
+                    val wifiManager = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                    wifiLock = wifiManager?.createWifiLock(
+                        WifiManager.WIFI_MODE_FULL_HIGH_PERF,
+                        "MqttAssistant:WifiKeepAliveLock"
+                    )?.apply {
+                        setReferenceCounted(false)
+                    }
                 }
-                Log.d(TAG, "Acquired WIFI_MODE_FULL_HIGH_PERF Lock")
+                wifiLock?.let {
+                    if (!it.isHeld) {
+                        it.acquire()
+                        Log.d(TAG, "Acquired WIFI_MODE_FULL_HIGH_PERF Lock")
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Error acquiring wake/wifi locks", e)
             }
-        } catch (e: Exception) {
-            Log.w(TAG, "Error acquiring wake/wifi locks", e)
+        }
+    }
+
+    private fun releaseWakeAndWifiLocks() {
+        synchronized(lockSync) {
+            try {
+                wakeLock?.let {
+                    if (it.isHeld) it.release()
+                }
+                wakeLock = null
+                wifiLock?.let {
+                    if (it.isHeld) it.release()
+                }
+                wifiLock = null
+                Log.d(TAG, "Released wake and wifi locks")
+            } catch (e: Exception) {
+                Log.w(TAG, "Error releasing locks", e)
+            }
         }
     }
 
@@ -468,12 +595,11 @@ class MqttBackgroundService : Service() {
             while (isActive) {
                 delay(15_000L) // 每 15 秒检查并刷新一次活跃心跳
                 try {
-                    // 1. 确保 WakeLock 与 WifiLock 在后台始终生效
-                    wakeLock?.let {
-                        if (!it.isHeld) it.acquire(60 * 1000L)
-                    }
-                    wifiLock?.let {
-                        if (!it.isHeld) it.acquire()
+                    // 1. 遵循 WakeLock 开关策略：开启则确保持有，关闭则释放
+                    if (storage.loadWakeLock()) {
+                        acquireWakeAndWifiLocks()
+                    } else {
+                        releaseWakeAndWifiLocks()
                     }
 
                     // 2. 探活底层 Socket 心跳
@@ -571,35 +697,33 @@ class MqttBackgroundService : Service() {
     }
 
     private var serviceNetworkCallback: ConnectivityManager.NetworkCallback? = null
-    private var lastServiceTransport: Int? = null
+    @Volatile
+    private var lastDefaultNetworkHandle: Long? = null
+    @Volatile
+    private var hadNetworkLost: Boolean = false
+    @Volatile
     private var lastServiceSwitchTimestamp: Long = 0L
 
     private fun registerNetworkCallback() {
         try {
-            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-            val request = NetworkRequest.Builder()
-                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                .build()
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
             val cb = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
-                    serviceScope.launch {
-                        ensureMqttConnected(applicationContext)
-                    }
-                }
+                    val newHandle = network.networkHandle
+                    val prevHandle = lastDefaultNetworkHandle
+                    val networkLostPreviously = hadNetworkLost
+                    lastDefaultNetworkHandle = newHandle
+                    hadNetworkLost = false
 
-                override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
-                    val currentTransport = when {
-                        networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> NetworkCapabilities.TRANSPORT_WIFI
-                        networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> NetworkCapabilities.TRANSPORT_CELLULAR
-                        networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> NetworkCapabilities.TRANSPORT_ETHERNET
-                        else -> null
-                    }
-                    if (currentTransport != null && lastServiceTransport != null && currentTransport != lastServiceTransport) {
+                    val shouldReconnect = (prevHandle != null && prevHandle != newHandle) || networkLostPreviously
+                    if (shouldReconnect && !MqttClientManager.isUiActive) {
                         val now = System.currentTimeMillis()
-                        // 2 秒防抖，防止弱网环境下网络抖动重复触发
                         if (now - lastServiceSwitchTimestamp > 2000L) {
                             lastServiceSwitchTimestamp = now
-                            Log.i(TAG, "Background Service: Network transport switched ($lastServiceTransport -> $currentTransport). Healing TCP connection...")
+                            Log.i(
+                                TAG,
+                                "Background Service: Default network available ($prevHandle -> $newHandle, lost=$networkLostPreviously). Reconnecting..."
+                            )
                             serviceScope.launch {
                                 try {
                                     MqttClientManager.disconnect()
@@ -608,14 +732,17 @@ class MqttBackgroundService : Service() {
                             }
                         }
                     }
-                    if (currentTransport != null) {
-                        lastServiceTransport = currentTransport
+                }
+
+                override fun onLost(network: Network) {
+                    if (network.networkHandle == lastDefaultNetworkHandle) {
+                        hadNetworkLost = true
                     }
                 }
             }
             serviceNetworkCallback = cb
-            cm?.registerNetworkCallback(request, cb)
-            Log.d(TAG, "Registered service network callback for transport auto-healing")
+            cm.registerDefaultNetworkCallback(cb)
+            Log.d(TAG, "Registered service default network callback")
         } catch (e: Exception) {
             Log.w(TAG, "Failed to register network callback in service", e)
         }
@@ -626,6 +753,8 @@ class MqttBackgroundService : Service() {
             val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
             serviceNetworkCallback?.let { cm?.unregisterNetworkCallback(it) }
             serviceNetworkCallback = null
+            lastDefaultNetworkHandle = null
+            hadNetworkLost = false
             Log.d(TAG, "Unregistered service network callback")
         } catch (_: Exception) {}
     }
@@ -639,17 +768,7 @@ class MqttBackgroundService : Service() {
         heartbeatJob?.cancel()
         serviceScope.cancel()
         MqttClientManager.removeMessageListener(backgroundMessageListener)
-        try {
-            wakeLock?.let {
-                if (it.isHeld) it.release()
-            }
-            wifiLock?.let {
-                if (it.isHeld) it.release()
-            }
-            Log.d(TAG, "Released wake and wifi locks")
-        } catch (e: Exception) {
-            Log.w(TAG, "Error releasing locks", e)
-        }
+        releaseWakeAndWifiLocks()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null

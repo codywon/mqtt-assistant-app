@@ -5,7 +5,6 @@ import android.content.Context
 import android.content.Intent
 import android.util.Log
 import com.example.data.MqttStorageRepository
-import com.example.model.BrokerProfile
 import com.example.service.MqttBackgroundService
 
 /**
@@ -33,7 +32,8 @@ class BootReceiver : BroadcastReceiver() {
             Intent.ACTION_MY_PACKAGE_REPLACED
         )
 
-        val storage = MqttStorageRepository(context.applicationContext)
+        val appContext = context.applicationContext ?: context
+        val storage = MqttStorageRepository(appContext)
         val shouldWakeUp = when {
             action in bootActions -> {
                 val autoStart = storage.loadAutoStartEnabled()
@@ -55,8 +55,14 @@ class BootReceiver : BroadcastReceiver() {
 
             if (activeBroker != null && activeBroker.host.isNotBlank()) {
                 val brokerHost = "${activeBroker.host}:${activeBroker.port}"
-                Log.i(TAG, "Wake up triggered by action ($action), starting MqttBackgroundService on host: $brokerHost")
-                MqttBackgroundService.startKeepAlive(context.applicationContext, brokerHost)
+                Log.i(TAG, "Wake up triggered by action ($action), scheduling pulse and starting MqttBackgroundService on host: $brokerHost")
+                // 先排期脉冲唤醒兜底，确保即便系统禁止开机直接启动前台服务也能在后台恢复连接
+                AlarmPulseReceiver.scheduleNextPulse(appContext)
+                try {
+                    MqttBackgroundService.startKeepAlive(appContext, brokerHost)
+                } catch (e: Exception) {
+                    Log.w(TAG, "Foreground service start denied on action ($action), relying on pulse alarm fallback", e)
+                }
             } else {
                 Log.w(TAG, "Wake up triggered by action ($action) but no valid broker profile configured.")
             }

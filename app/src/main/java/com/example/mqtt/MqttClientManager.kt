@@ -43,6 +43,14 @@ object MqttClientManager {
     private val connectMutex = Mutex()
     private val _isConnecting = AtomicBoolean(false)
     private var lastReportedConnectedState: Boolean? = null
+    private var lastTlsPermissiveState: Boolean? = null
+
+    /**
+     * Controls whether self-signed or private CA broker certificates are accepted.
+     * Defaults to true for compatibility with industrial IoT brokers.
+     */
+    @Volatile
+    var allowInsecureSelfSignedTls: Boolean = true
 
     var lastConfig: MqttServerConfig? = null
         private set
@@ -79,37 +87,96 @@ object MqttClientManager {
         onConnectionStateChanged?.invoke(isConnected, cause)
     }
 
-    /**
-     * Normalizes broker host and port into standard URI scheme.
-     * Prevents common user input mistakes (e.g. "tcp://192.168.1.100", "broker.emqx.io:1883", "mqtt://...").
-     */
-    fun normalizeBrokerUrl(rawHost: String, port: Int, isTls: Boolean): String {
-        var host = rawHost.trim()
-        var scheme = if (isTls || port == 8883) "ssl" else "tcp"
+    private data class ParsedEndpoint(
+        val scheme: String?,
+        val host: String,
+        val port: Int?,
+        val pathAndQuery: String
+    )
 
-        val knownSchemes = listOf("ssl://", "tcp://", "ws://", "wss://", "mqtt://", "mqtts://")
-        for (s in knownSchemes) {
-            if (host.startsWith(s, ignoreCase = true)) {
-                scheme = s.removeSuffix("://").lowercase()
-                if (scheme == "mqtt") scheme = "tcp"
-                if (scheme == "mqtts") scheme = "ssl"
-                host = host.substring(s.length).trim()
-                break
+    private fun parseEndpoint(rawInput: String): ParsedEndpoint {
+        var remaining = rawInput.trim()
+        var explicitScheme: String? = null
+
+        val schemeMatch = Regex("^([a-zA-Z][a-zA-Z0-9+.-]*)://").find(remaining)
+        if (schemeMatch != null) {
+            explicitScheme = schemeMatch.groupValues[1].lowercase()
+            remaining = remaining.substring(schemeMatch.value.length).trim()
+        }
+
+        // Split authority and path/query/fragment before inspecting host and port
+        val pathStartIdx = remaining.indexOfFirst { it == '/' || it == '?' || it == '#' }
+        val authority: String
+        val pathAndQuery: String
+        if (pathStartIdx >= 0) {
+            authority = remaining.substring(0, pathStartIdx).trim()
+            pathAndQuery = remaining.substring(pathStartIdx).trim()
+        } else {
+            authority = remaining
+            pathAndQuery = ""
+        }
+
+        val hostPort = authority.substringAfterLast('@')
+        val host: String
+        val parsedPort: Int?
+        if (hostPort.startsWith("[")) {
+            val closeBracket = hostPort.indexOf(']')
+            if (closeBracket > 0) {
+                host = hostPort.substring(0, closeBracket + 1)
+                val afterBracket = hostPort.substring(closeBracket + 1)
+                parsedPort = if (afterBracket.startsWith(":")) {
+                    afterBracket.substring(1).toIntOrNull()
+                } else {
+                    null
+                }
+            } else {
+                host = hostPort
+                parsedPort = null
+            }
+        } else {
+            val firstColon = hostPort.indexOf(':')
+            val lastColon = hostPort.lastIndexOf(':')
+            if (firstColon >= 0 && firstColon == lastColon) {
+                host = hostPort.substring(0, firstColon).trim()
+                parsedPort = hostPort.substring(firstColon + 1).trim().toIntOrNull()
+            } else {
+                // Either no colon (domain/IPv4) or multiple colons (unbracketed IPv6 literal)
+                host = hostPort.trim()
+                parsedPort = null
             }
         }
 
-        val cleanHost: String
-        val actualPort: Int
-        if (host.contains(":")) {
-            val parts = host.split(":")
-            cleanHost = parts[0].trim()
-            actualPort = parts.getOrNull(1)?.toIntOrNull() ?: port
-        } else {
-            cleanHost = host.trim().trimEnd('/')
-            actualPort = port
+        return ParsedEndpoint(explicitScheme, host, parsedPort, pathAndQuery)
+    }
+
+    /**
+     * Normalizes broker host and port into standard URI scheme.
+     * Supports tcp://, ssl://, ws://, wss:// (preserving WebSocket paths),
+     * mqtt://, mqtts://, and bracketed/unbracketed IPv6 hosts.
+     */
+    fun normalizeBrokerUrl(rawHost: String, port: Int, isTls: Boolean): String {
+        val parsed = parseEndpoint(rawHost)
+        val defaultScheme = if (isTls || port == 8883) "ssl" else "tcp"
+        val scheme = when (parsed.scheme) {
+            "ssl", "tcp", "ws", "wss" -> parsed.scheme
+            "mqtt" -> "tcp"
+            "mqtts" -> "ssl"
+            else -> defaultScheme
         }
 
-        return "$scheme://$cleanHost:$actualPort"
+        val normalizedHost = if (!parsed.host.startsWith("[") && parsed.host.contains(":")) {
+            "[${parsed.host}]"
+        } else {
+            parsed.host
+        }
+        val actualPort = parsed.port ?: port
+        val path = if (scheme == "ws" || scheme == "wss") {
+            parsed.pathAndQuery
+        } else {
+            ""
+        }
+
+        return "$scheme://$normalizedHost:$actualPort$path"
     }
 
     /**
@@ -129,7 +196,8 @@ object MqttClientManager {
                 currentConfig.username == config.username &&
                 currentConfig.password == config.password &&
                 currentConfig.tlsEnabled == config.tlsEnabled &&
-                currentConfig.cleanSession == config.cleanSession
+                currentConfig.cleanSession == config.cleanSession &&
+                lastTlsPermissiveState == allowInsecureSelfSignedTls
             ) {
                 val isAlive = checkSocketAlive()
                 if (isAlive) {
@@ -164,6 +232,7 @@ object MqttClientManager {
                 mqttClient = client
 
                 lastConfig = config
+                lastTlsPermissiveState = allowInsecureSelfSignedTls
 
                 val options = MqttConnectOptions().apply {
                     isCleanSession = config.cleanSession
@@ -179,13 +248,19 @@ object MqttClientManager {
                         password = config.password.toCharArray()
                     }
 
-                    // TLS/SSL support with permissive trust manager for IoT and self-hosted brokers
+                    // TLS/SSL support with configurable self-signed certificate compatibility for IoT brokers
                     if (brokerUrl.startsWith("ssl://") || brokerUrl.startsWith("wss://")) {
                         try {
                             val cleanHost = hostWithoutPort(config.host)
-                            socketFactory = createTrustAllSocketFactory(cleanHost)
-                            // Also disable hostname verification for self-signed or direct IP brokers
-                            setHttpsHostnameVerificationEnabled(false)
+                            if (allowInsecureSelfSignedTls) {
+                                socketFactory = createTrustAllSocketFactory(cleanHost)
+                                // Also disable hostname verification for self-signed or direct IP brokers
+                                setHttpsHostnameVerificationEnabled(false)
+                            } else {
+                                val defaultFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
+                                socketFactory = SniSSLSocketFactory(defaultFactory, cleanHost)
+                                setHttpsHostnameVerificationEnabled(true)
+                            }
                         } catch (e: Exception) {
                             Log.w(TAG, "Failed to set custom SSLSocketFactory, falling back to default", e)
                         }
@@ -252,14 +327,8 @@ object MqttClientManager {
         }
     }
 
-    private fun hostWithoutPort(rawHost: String): String {
-        return rawHost.trim()
-            .removePrefix("http://").removePrefix("https://")
-            .removePrefix("tcp://").removePrefix("ssl://")
-            .removePrefix("ws://").removePrefix("wss://")
-            .removePrefix("mqtt://").removePrefix("mqtts://")
-            .substringBefore(":")
-            .substringBefore("/")
+    internal fun hostWithoutPort(rawHost: String): String {
+        return parseEndpoint(rawHost).host
     }
 
     /**

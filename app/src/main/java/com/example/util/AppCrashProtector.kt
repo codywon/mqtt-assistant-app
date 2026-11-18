@@ -1,52 +1,67 @@
 package com.example.util
 
 import android.content.Context
+import android.os.Looper
 import android.util.Log
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * 生产级应用全局崩溃防御与守护中心：
- * 1. 拦截主线程与后台工作线程中的未捕获异常，防止因 Android 12+ 前台服务启动限制 (ForegroundServiceStartNotAllowedException)、
- *    通知栏 PendingIntent 栈异常或系统窗口焦点争抢引发应用闪退；
- * 2. 区分致命异常与系统可忽略的瞬态异常，实施平稳优雅降级；
+ * 1. 主线程未捕获异常必须立即交由系统默认处理器处理，避免 Looper.loop() 退出后产生冻结僵尸 ANR；
+ * 2. 仅针对后台工作线程中已知良性的系统前台服务限制或通知瞬态异常，在记录日志后实施温和降级抑制；
  * 3. 详细输出崩溃日志堆栈，便于排查定位。
  */
 object AppCrashProtector {
     private const val TAG = "AppCrashProtector"
-    private var isInitialized = false
+    private val isInitialized = AtomicBoolean(false)
 
     fun init(context: Context) {
-        if (isInitialized) return
-        isInitialized = true
+        if (!isInitialized.compareAndSet(false, true)) return
 
         val defaultHandler = Thread.getDefaultUncaughtExceptionHandler()
 
         Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
             Log.e(TAG, "Uncaught exception intercepted in thread [${thread.name}]", throwable)
 
-            val isIgnorableFgsException = isForegroundServiceRestriction(throwable)
-            val isIgnorableNotificationException = isNotificationSecurityException(throwable)
-
-            if (isIgnorableFgsException || isIgnorableNotificationException) {
-                Log.w(TAG, "Successfully intercepted and suppressed non-fatal system restriction exception: ${throwable.message}")
+            val isMainThread = try {
+                thread === Looper.getMainLooper()?.thread
+            } catch (_: Throwable) {
+                false
+            }
+            if (isMainThread) {
+                // 主线程异常绝不可吞掉后直接 return，否则 Looper.loop() 已退出会导致界面死锁并引发 ANR
+                defaultHandler?.uncaughtException(thread, throwable)
                 return@setDefaultUncaughtExceptionHandler
             }
 
-            // 对于其它未知未捕获致命异常，记录详细日志后交由系统默认处理器处理
+            if (throwable !is Error &&
+                (isForegroundServiceRestriction(throwable) || isNotificationSecurityException(throwable))
+            ) {
+                Log.w(
+                    TAG,
+                    "Intercepted and suppressed benign background system restriction exception: ${throwable.message}"
+                )
+                return@setDefaultUncaughtExceptionHandler
+            }
+
+            // 对于其它未捕获异常，记录详细日志后交由系统默认处理器处理
             defaultHandler?.uncaughtException(thread, throwable)
         }
         Log.i(TAG, "AppCrashProtector initialized successfully")
     }
 
     private fun isForegroundServiceRestriction(throwable: Throwable): Boolean {
+        val visited = HashSet<Throwable>()
         var current: Throwable? = throwable
-        while (current != null) {
+        while (current != null && visited.add(current)) {
             val name = current.javaClass.name
             val msg = current.message ?: ""
             if (name.contains("ForegroundServiceStartNotAllowedException") ||
                 name.contains("ForegroundServiceDidNotStartInTimeException") ||
-                msg.contains("ForegroundService") ||
+                name.contains("CannotPostForegroundServiceNotificationException") ||
                 msg.contains("startForegroundService() not allowed") ||
-                msg.contains("Starting FGS with type dataSync caller")
+                msg.contains("Context.startForegroundService() did not then call Service.startForeground()") ||
+                msg.contains("Starting FGS with type")
             ) {
                 return true
             }
@@ -56,8 +71,9 @@ object AppCrashProtector {
     }
 
     private fun isNotificationSecurityException(throwable: Throwable): Boolean {
+        val visited = HashSet<Throwable>()
         var current: Throwable? = throwable
-        while (current != null) {
+        while (current != null && visited.add(current)) {
             val msg = current.message ?: ""
             if (msg.contains("Bad notification posted") ||
                 msg.contains("calling startActivity() from outside of an Activity context requires the FLAG_ACTIVITY_NEW_TASK")

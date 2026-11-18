@@ -13,7 +13,9 @@ import com.example.mqtt.MqttClientManager
 import com.example.service.MqttBackgroundService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * 穿透 Doze 深度休眠的精准脉冲心跳广播接收器：
@@ -119,6 +121,7 @@ class AlarmPulseReceiver : BroadcastReceiver() {
         // 获取临时唤醒锁维持 10 秒，确保 Socket I/O 完成
         wakeLock?.acquire(10_000L)
 
+        val appContext = context.applicationContext ?: context
         val pendingResult = goAsync()
         CoroutineScope(Dispatchers.IO).launch {
             try {
@@ -127,11 +130,25 @@ class AlarmPulseReceiver : BroadcastReceiver() {
                     MqttClientManager.pingOrKeepAlive()
                 } else if (!MqttClientManager.isConnecting) {
                     Log.d(TAG, "Pulse detected disconnected socket in sleep: restoring connection...")
-                    val res = MqttBackgroundService.ensureMqttConnected(context.applicationContext)
-                    if (res.isSuccess) {
-                        Log.i(TAG, "Pulse successfully reconnected MQTT broker in sleep!")
-                    } else {
-                        Log.w(TAG, "Pulse reconnect attempt failed: ${res.exceptionOrNull()?.message}")
+                    val res = withTimeoutOrNull(7_500L) {
+                        CoroutineScope(Dispatchers.IO).async {
+                            try {
+                                MqttBackgroundService.ensureMqttConnected(appContext)
+                            } catch (t: Throwable) {
+                                Result.failure(t)
+                            }
+                        }.await()
+                    }
+                    when {
+                        res == null -> {
+                            Log.w(TAG, "Pulse reconnect timed out after 7500ms")
+                        }
+                        res.isSuccess -> {
+                            Log.i(TAG, "Pulse successfully reconnected MQTT broker in sleep!")
+                        }
+                        else -> {
+                            Log.w(TAG, "Pulse reconnect attempt failed: ${res.exceptionOrNull()?.message}")
+                        }
                     }
                 }
             } catch (e: Exception) {
@@ -139,14 +156,14 @@ class AlarmPulseReceiver : BroadcastReceiver() {
             } finally {
                 // 无论成功与否，只要后台服务处于运行状态，自动调度下一次脉冲
                 if (MqttBackgroundService.isRunning) {
-                    scheduleNextPulse(context)
+                    scheduleNextPulse(appContext)
                 }
                 try {
                     if (wakeLock?.isHeld == true) {
                         wakeLock.release()
                     }
                 } catch (_: Exception) {}
-                pendingResult.finish()
+                pendingResult?.finish()
             }
         }
     }
