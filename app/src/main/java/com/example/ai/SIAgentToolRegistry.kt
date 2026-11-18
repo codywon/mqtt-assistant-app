@@ -24,7 +24,8 @@ class SIAgentToolRegistry(
     val onClearRadarTrap: (() -> Unit)? = null,
     val activeRadarTrapProvider: (() -> com.example.model.DynamicRadarTrap?)? = null,
     val onTslProtocolSaved: ((com.example.model.TslProtocol) -> Unit)? = null,
-    val onSetTslKeyIndicator: ((protocolQuery: String, fieldQuery: String) -> String)? = null
+    val onSetTslKeyIndicator: ((protocolQuery: String, fieldQuery: String) -> String)? = null,
+    val onProtocolKnowledgeSaved: ((ProtocolKnowledge) -> Unit)? = null
 ) {
 
     companion object {
@@ -931,6 +932,7 @@ class SIAgentToolRegistry(
                             sampleHex = hex
                         )
                         storage.saveProtocolKnowledge(item)
+                        onProtocolKnowledgeSaved?.invoke(item)
                         "协议规则【$name】已成功沉淀并持久化至应用知识库！后续涉及相关主题或设备时将自动应用该解析规则。"
                     }
                 }

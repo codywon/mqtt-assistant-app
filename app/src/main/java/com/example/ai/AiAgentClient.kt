@@ -3,7 +3,10 @@ package com.example.ai
 import android.util.Log
 import com.example.model.AiAgentConfig
 import com.example.model.AiChatMessage
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -232,7 +235,8 @@ class AiAgentClient(
         onChunk: (delta: String, isThinking: Boolean) -> Unit,
         onToolAction: (actionText: String) -> Unit,
         onError: (errorText: String) -> Unit,
-        onComplete: (fullContent: String, reasoningContent: String) -> Unit
+        onComplete: (fullContent: String, reasoningContent: String) -> Unit,
+        onStepStreamReset: (() -> Unit)? = null
     ) = withContext(Dispatchers.IO) {
         if (config.apiKey.isBlank()) {
             onError("未配置 API Key。请点击右上角设置图标填入大模型 API Key（推荐使用 DeepSeek、通义千问或 Gemini）")
@@ -347,9 +351,12 @@ class AiAgentClient(
                 }
 
                 var conn: HttpURLConnection? = null
-                var attemptRawSnippet = StringBuilder()
+                var cancelHandle: kotlinx.coroutines.DisposableHandle? = null
+                val attemptRawSnippet = StringBuilder()
+                var emittedChunksInAttempt = false
 
                 try {
+                    currentCoroutineContext().ensureActive()
                     val baseUrl = config.baseUrl.trim().trimEnd('/')
                     val endpoint = if (baseUrl.endsWith("/v1")) "$baseUrl/chat/completions" else "$baseUrl/v1/chat/completions"
                     val url = URL(endpoint)
@@ -363,6 +370,14 @@ class AiAgentClient(
                         setRequestProperty("Authorization", "Bearer ${config.apiKey.trim()}")
                         setRequestProperty("Content-Type", "application/json; charset=UTF-8")
                         setRequestProperty("Accept", if (currentStream) "text/event-stream" else "application/json")
+                    }
+                    val activeConn = conn
+                    cancelHandle = currentCoroutineContext()[kotlinx.coroutines.Job]?.invokeOnCompletion { cause ->
+                        if (cause != null) {
+                            try {
+                                activeConn.disconnect()
+                            } catch (_: Exception) {}
+                        }
                     }
 
                     conn.outputStream.use { os ->
@@ -405,6 +420,7 @@ class AiAgentClient(
                         val toolCallMap = mutableMapOf<Int, Triple<StringBuilder, StringBuilder, StringBuilder>>()
 
                         while (line != null) {
+                            currentCoroutineContext().ensureActive()
                             val trimmed = line.trim()
                             if (attemptRawSnippet.length < 2000 && trimmed.isNotEmpty()) {
                                 attemptRawSnippet.append(trimmed).append("\n")
@@ -438,6 +454,7 @@ class AiAgentClient(
                                         if (reasoningDelta.isNotEmpty() && reasoningDelta != "null") {
                                             currentStepReasoning.append(reasoningDelta)
                                             fullAccumulatedReasoning.append(reasoningDelta)
+                                            emittedChunksInAttempt = true
                                             onChunk(reasoningDelta, true)
                                         }
 
@@ -455,6 +472,7 @@ class AiAgentClient(
                                         if (contentDelta.isNotEmpty() && contentDelta != "null") {
                                             currentStepContent.append(contentDelta)
                                             fullAccumulatedContent.append(contentDelta)
+                                            emittedChunksInAttempt = true
                                             onChunk(contentDelta, false)
                                         }
 
@@ -484,7 +502,9 @@ class AiAgentClient(
                                             }
                                         }
                                     }
-                                } catch (_: Exception) {}
+                                } catch (e: Exception) {
+                                    if (e is CancellationException) throw e
+                                }
                             }
                             line = reader.readLine()
                         }
@@ -535,6 +555,7 @@ class AiAgentClient(
                             if (reasoningText.isNotBlank()) {
                                 currentStepReasoning.append(reasoningText)
                                 fullAccumulatedReasoning.append(reasoningText)
+                                emittedChunksInAttempt = true
                                 onChunk(reasoningText, true)
                             }
 
@@ -550,6 +571,7 @@ class AiAgentClient(
                             if (contentText.isNotBlank()) {
                                 currentStepContent.append(contentText)
                                 fullAccumulatedContent.append(contentText)
+                                emittedChunksInAttempt = true
                                 onChunk(contentText, false)
                             }
 
@@ -611,9 +633,11 @@ class AiAgentClient(
                     }
 
                 } catch (e: Exception) {
+                    if (e is CancellationException) throw e
                     Log.w(TAG, "[Tier $tierAttempt 异常] ${e.message}", e)
                     lastRawSnippet = "异常: ${e.message}\n" + attemptRawSnippet.take(500)
                 } finally {
+                    cancelHandle?.dispose()
                     conn?.disconnect()
                 }
 
@@ -621,6 +645,9 @@ class AiAgentClient(
                 // Tier 1 (流式原生) 失败 -> 尝试 Tier 2 (流式文本无 tools)
                 // Tier 2 (流式文本) 失败 -> 尝试 Tier 3 (稳定非流式单次 POST)
                 if (!stepSucceeded && tierAttempt < maxTierAttempts) {
+                    if (emittedChunksInAttempt) {
+                        onStepStreamReset?.invoke()
+                    }
                     if (useNativeTools) {
                         Log.i(TAG, "自愈状态机流转: 原生流式失败 -> 降级为纯文本流式模式 (Tier 2)")
                         useNativeTools = false
@@ -869,7 +896,9 @@ class AiAgentClient(
                         results.add(buildToolCallJson(name, argsStr))
                     }
                 }
-            } catch (_: Exception) {}
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+            }
         }
         if (results.isNotEmpty()) return results
 
@@ -886,7 +915,9 @@ class AiAgentClient(
                         results.add(buildToolCallJson(name, args.toString()))
                     }
                 }
-            } catch (_: Exception) {}
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+            }
         }
         if (results.isNotEmpty()) return results
 
@@ -909,7 +940,8 @@ class AiAgentClient(
         if (trimmed.startsWith("{") && trimmed.endsWith("}")) return trimmed
         return try {
             JSONObject().apply { put("query", trimmed) }.toString()
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
             "{}"
         }
     }

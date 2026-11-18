@@ -38,7 +38,13 @@ data class BackupData(
     val includeFilters: List<String>,
     val excludeFilters: List<String>,
     val aiConfig: AiAgentConfig? = null,
-    val protocolKnowledgeList: List<ProtocolKnowledge> = emptyList()
+    val protocolKnowledgeList: List<ProtocolKnowledge> = emptyList(),
+    val tslProtocols: List<TslProtocol> = emptyList(),
+    val hasBrokerProfiles: Boolean = false,
+    val hasPublishPresets: Boolean = false,
+    val hasSubscriptions: Boolean = false,
+    val hasProtocolKnowledgeList: Boolean = false,
+    val hasTslProtocols: Boolean = false
 )
 
 object ConfigBackupHelper {
@@ -54,7 +60,8 @@ object ConfigBackupHelper {
         includeFilters: List<String>,
         excludeFilters: List<String>,
         aiConfig: AiAgentConfig? = null,
-        protocols: List<ProtocolKnowledge> = emptyList()
+        protocols: List<ProtocolKnowledge> = emptyList(),
+        tslProtocols: List<TslProtocol> = emptyList()
     ): JSONObject {
         val root = JSONObject()
         root.put("version", 2)
@@ -113,6 +120,7 @@ object ConfigBackupHelper {
                 put("qos", p.qos)
                 put("retain", p.retain)
                 put("payload", p.payload)
+                put("isHex", p.isHex)
             }
             presetArray.put(pObj)
         }
@@ -150,22 +158,27 @@ object ConfigBackupHelper {
         }
 
         // 6. Protocol Knowledge Clarification Workbench
-        if (protocols.isNotEmpty()) {
-            val protoArr = JSONArray()
-            protocols.forEach { p ->
-                protoArr.put(
-                    JSONObject().apply {
-                        put("id", p.id)
-                        put("name", p.name)
-                        put("topicFilter", p.topicFilter)
-                        put("description", p.description)
-                        put("sampleHex", p.sampleHex)
-                        put("createdAt", p.createdAt)
-                    }
-                )
-            }
-            root.put("protocolKnowledgeList", protoArr)
+        val protoArr = JSONArray()
+        protocols.forEach { p ->
+            protoArr.put(
+                JSONObject().apply {
+                    put("id", p.id)
+                    put("name", p.name)
+                    put("topicFilter", p.topicFilter)
+                    put("description", p.description)
+                    put("sampleHex", p.sampleHex)
+                    put("createdAt", p.createdAt)
+                }
+            )
         }
+        root.put("protocolKnowledgeList", protoArr)
+
+        // 7. TSL 物模型协议库
+        val tslArr = JSONArray()
+        tslProtocols.forEach { tsl ->
+            tslArr.put(tsl.toJson())
+        }
+        root.put("tslProtocols", tslArr)
 
         return root
     }
@@ -180,10 +193,11 @@ object ConfigBackupHelper {
         includeFilters: List<String>,
         excludeFilters: List<String>,
         aiConfig: AiAgentConfig? = null,
-        protocols: List<ProtocolKnowledge> = emptyList()
+        protocols: List<ProtocolKnowledge> = emptyList(),
+        tslProtocols: List<TslProtocol> = emptyList()
     ): File {
         val root = buildBackupJsonObject(
-            profiles, activeId, presets, subs, serverConfig, includeFilters, excludeFilters, aiConfig, protocols
+            profiles, activeId, presets, subs, serverConfig, includeFilters, excludeFilters, aiConfig, protocols, tslProtocols
         )
         // Write to cache exports directory
         val exportDir = File(context.cacheDir, "exports").apply { if (!exists()) mkdirs() }
@@ -205,10 +219,11 @@ object ConfigBackupHelper {
         includeFilters: List<String>,
         excludeFilters: List<String>,
         aiConfig: AiAgentConfig? = null,
-        protocols: List<ProtocolKnowledge> = emptyList()
+        protocols: List<ProtocolKnowledge> = emptyList(),
+        tslProtocols: List<TslProtocol> = emptyList()
     ): String {
         val root = buildBackupJsonObject(
-            profiles, activeId, presets, subs, serverConfig, includeFilters, excludeFilters, aiConfig, protocols
+            profiles, activeId, presets, subs, serverConfig, includeFilters, excludeFilters, aiConfig, protocols, tslProtocols
         )
         val jsonStr = root.toString()
         val byteStream = java.io.ByteArrayOutputStream()
@@ -267,11 +282,12 @@ object ConfigBackupHelper {
         val activeBrokerId = root.optString("activeBrokerId", "")
 
         // 1. Broker profiles
+        val hasBrokerProfiles = root.has("brokerProfiles") && !root.isNull("brokerProfiles")
         val profiles = mutableListOf<BrokerProfile>()
-        if (root.has("brokerProfiles")) {
-            val arr = root.getJSONArray("brokerProfiles")
+        if (hasBrokerProfiles) {
+            val arr = root.optJSONArray("brokerProfiles") ?: JSONArray()
             for (i in 0 until arr.length()) {
-                val obj = arr.getJSONObject(i)
+                val obj = arr.optJSONObject(i) ?: continue
                 profiles.add(
                     BrokerProfile(
                         id = obj.optString("id", UUID.randomUUID().toString()),
@@ -291,11 +307,12 @@ object ConfigBackupHelper {
         }
 
         // 2. Publish Presets
+        val hasPublishPresets = root.has("publishPresets") && !root.isNull("publishPresets")
         val presets = mutableListOf<PublishPreset>()
-        if (root.has("publishPresets")) {
-            val arr = root.getJSONArray("publishPresets")
+        if (hasPublishPresets) {
+            val arr = root.optJSONArray("publishPresets") ?: JSONArray()
             for (i in 0 until arr.length()) {
-                val obj = arr.getJSONObject(i)
+                val obj = arr.optJSONObject(i) ?: continue
                 presets.add(
                     PublishPreset(
                         id = obj.optString("id", UUID.randomUUID().toString()),
@@ -303,18 +320,20 @@ object ConfigBackupHelper {
                         topic = obj.optString("topic", ""),
                         qos = obj.optInt("qos", 0),
                         retain = obj.optBoolean("retain", false),
-                        payload = obj.optString("payload", "{}")
+                        payload = obj.optString("payload", "{}"),
+                        isHex = obj.optBoolean("isHex", false)
                     )
                 )
             }
         }
 
         // 3. Subscriptions
+        val hasSubscriptions = root.has("subscriptions") && !root.isNull("subscriptions")
         val subs = mutableListOf<SubscriptionItem>()
-        if (root.has("subscriptions")) {
-            val arr = root.getJSONArray("subscriptions")
+        if (hasSubscriptions) {
+            val arr = root.optJSONArray("subscriptions") ?: JSONArray()
             for (i in 0 until arr.length()) {
-                val obj = arr.getJSONObject(i)
+                val obj = arr.optJSONObject(i) ?: continue
                 subs.add(
                     SubscriptionItem(
                         id = obj.optString("id", UUID.randomUUID().toString()),
@@ -340,6 +359,8 @@ object ConfigBackupHelper {
         var bufferThreshold = 10000
         var backgroundKeepAlive = true
         var wakeLockEnabled = true
+        var autoStartEnabled = false
+        var processGuardEnabled = true
         val includeFilters = mutableListOf<String>()
         val excludeFilters = mutableListOf<String>()
 
@@ -353,21 +374,22 @@ object ConfigBackupHelper {
             bufferThreshold = cfg.optInt("bufferThreshold", 10000)
             backgroundKeepAlive = cfg.optBoolean("backgroundKeepAlive", true)
             wakeLockEnabled = cfg.optBoolean("wakeLockEnabled", true)
-            val autoStart = cfg.optBoolean("autoStartEnabled", false)
+            autoStartEnabled = cfg.optBoolean("autoStartEnabled", false)
+            processGuardEnabled = cfg.optBoolean("processGuardEnabled", true)
 
             if (cfg.has("includeFilters")) {
-                val arr = cfg.getJSONArray("includeFilters")
+                val arr = cfg.optJSONArray("includeFilters") ?: JSONArray()
                 for (i in 0 until arr.length()) includeFilters.add(arr.getString(i))
             }
             if (cfg.has("excludeFilters")) {
-                val arr = cfg.getJSONArray("excludeFilters")
+                val arr = cfg.optJSONArray("excludeFilters") ?: JSONArray()
                 for (i in 0 until arr.length()) excludeFilters.add(arr.getString(i))
             }
         }
 
         // 5. AI Agent & LLM Configuration
         var aiConfig: AiAgentConfig? = null
-        if (root.has("aiConfig")) {
+        if (root.has("aiConfig") && !root.isNull("aiConfig")) {
             val a = root.getJSONObject("aiConfig")
             aiConfig = AiAgentConfig(
                 apiKey = a.optString("apiKey", ""),
@@ -382,11 +404,12 @@ object ConfigBackupHelper {
         }
 
         // 6. Protocol Knowledge Clarification Workbench
+        val hasProtocolKnowledgeList = root.has("protocolKnowledgeList") && !root.isNull("protocolKnowledgeList")
         val protocolList = mutableListOf<ProtocolKnowledge>()
-        if (root.has("protocolKnowledgeList")) {
-            val arr = root.getJSONArray("protocolKnowledgeList")
+        if (hasProtocolKnowledgeList) {
+            val arr = root.optJSONArray("protocolKnowledgeList") ?: JSONArray()
             for (i in 0 until arr.length()) {
-                val obj = arr.getJSONObject(i)
+                val obj = arr.optJSONObject(i) ?: continue
                 protocolList.add(
                     ProtocolKnowledge(
                         id = obj.optString("id", UUID.randomUUID().toString()),
@@ -397,6 +420,19 @@ object ConfigBackupHelper {
                         createdAt = obj.optLong("createdAt", System.currentTimeMillis())
                     )
                 )
+            }
+        }
+
+        // 7. TSL 物模型协议库
+        val hasTslProtocols = root.has("tslProtocols") && !root.isNull("tslProtocols")
+        val tslList = mutableListOf<TslProtocol>()
+        if (hasTslProtocols) {
+            val arr = root.optJSONArray("tslProtocols") ?: JSONArray()
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                try {
+                    tslList.add(TslProtocol.fromJson(obj))
+                } catch (_: Exception) {}
             }
         }
 
@@ -415,12 +451,18 @@ object ConfigBackupHelper {
             bufferThreshold = bufferThreshold,
             backgroundKeepAlive = backgroundKeepAlive,
             wakeLockEnabled = wakeLockEnabled,
-            autoStartEnabled = if (root.has("globalSettings")) root.getJSONObject("globalSettings").optBoolean("autoStartEnabled", false) else false,
-            processGuardEnabled = if (root.has("globalSettings")) root.getJSONObject("globalSettings").optBoolean("processGuardEnabled", true) else true,
+            autoStartEnabled = autoStartEnabled,
+            processGuardEnabled = processGuardEnabled,
             includeFilters = includeFilters,
             excludeFilters = excludeFilters,
             aiConfig = aiConfig,
-            protocolKnowledgeList = protocolList
+            protocolKnowledgeList = protocolList,
+            tslProtocols = tslList,
+            hasBrokerProfiles = hasBrokerProfiles,
+            hasPublishPresets = hasPublishPresets,
+            hasSubscriptions = hasSubscriptions,
+            hasProtocolKnowledgeList = hasProtocolKnowledgeList,
+            hasTslProtocols = hasTslProtocols
         )
     }
 
@@ -587,7 +629,7 @@ object ConfigBackupHelper {
                     ProtocolKnowledge(
                         id = obj.optString("id", extractedTsl?.id ?: UUID.randomUUID().toString()),
                         name = name.ifBlank { extractedTsl?.name ?: "未命名协议" },
-                        topicFilter = topic.ifBlank { extractedTsl?.matchTopic ?: "+/+#" },
+                        topicFilter = topic.ifBlank { extractedTsl?.matchTopic ?: "#" },
                         description = if (desc.isNotBlank()) desc else (extractedTsl?.toJson()?.toString(2) ?: name),
                         sampleHex = obj.optString("sampleHex", "").trim(),
                         createdAt = obj.optLong("createdAt", System.currentTimeMillis())

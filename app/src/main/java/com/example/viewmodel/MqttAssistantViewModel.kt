@@ -7,8 +7,6 @@ import android.content.Context
 import android.os.PowerManager
 import android.net.ConnectivityManager
 import android.net.Network
-import android.net.NetworkCapabilities
-import android.net.NetworkRequest
 import android.net.Uri
 import android.util.Log
 import com.example.util.AutoExportHelper
@@ -63,6 +61,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.nio.ByteBuffer
+import java.nio.charset.CharacterCodingException
+import java.nio.charset.CodingErrorAction
 import java.text.SimpleDateFormat
 import java.util.concurrent.atomic.AtomicLong
 import java.util.Date
@@ -295,6 +296,18 @@ class MqttAssistantViewModel(application: Application) : AndroidViewModel(applic
         },
         onSetTslKeyIndicator = { protocolQuery, fieldQuery ->
             setTslProtocolKeyIndicator(protocolQuery, fieldQuery)
+        },
+        onProtocolKnowledgeSaved = { item ->
+            viewModelScope.launch(Dispatchers.IO) {
+                tryExtractAndSaveEmbeddedTsl(item)
+                val updatedKnowledge = storage.loadAllProtocolKnowledge()
+                val updatedTsl = storage.loadEnabledTslProtocols()
+                withContext(Dispatchers.Main) {
+                    protocolKnowledgeList.value = updatedKnowledge
+                    tslProtocols.value = updatedTsl
+                    reparseAllLivePacketsWithTsl()
+                }
+            }
         }
     )
     private val aiAgentClient = AiAgentClient(toolRegistry)
@@ -309,6 +322,7 @@ class MqttAssistantViewModel(application: Application) : AndroidViewModel(applic
     val currentAiActionStatus = MutableStateFlow("")
     val pendingAiPromptQueue = MutableStateFlow<List<String>>(emptyList())
     private var aiJob: Job? = null
+    private val aiRequestToken = AtomicLong(0L)
 
     // --- 场景 1: 单条报文 AI 结构化透视与逆向解码状态 ---
     val inspectingPacket = MutableStateFlow<MqttLogPacket?>(null)
@@ -316,6 +330,7 @@ class MqttAssistantViewModel(application: Application) : AndroidViewModel(applic
     val isPacketInspecting = MutableStateFlow(false)
     val packetInspectionThinking = MutableStateFlow("")
     private var packetInspectJob: Job? = null
+    private val packetInspectToken = AtomicLong(0L)
 
     // --- 场景 3: 现场主动巡检与异常预警雷达状态 (深度联动 TSL 物模型越限报警) ---
     val liveHealthWatchdogState: StateFlow<LiveHealthWatchdogState> = combine(
@@ -343,23 +358,7 @@ class MqttAssistantViewModel(application: Application) : AndroidViewModel(applic
             // 彻底遵从用户需求：绝不强制自动注入对不上的预置模板！
             // 从用户已保存的协议澄清知识库中，深度同步所有合法的 TSL 物模型规则到底层微秒级执行引擎
             savedProtocols.forEach { proto ->
-                val descStr = proto.description.trim()
-                if (descStr.startsWith("{") && (descStr.contains("\"fields\"") || descStr.contains("'fields'"))) {
-                    try {
-                        val json = JSONObject(descStr)
-                        if (json.has("fields")) {
-                            val parsed = com.example.model.TslProtocol.fromJson(json)
-                            val finalTopic = proto.topicFilter.ifBlank { parsed.matchTopic }
-                            val finalName = proto.name.ifBlank { parsed.name }
-                            val tslToSave = parsed.copy(
-                                id = proto.id,
-                                name = finalName,
-                                matchTopic = finalTopic
-                            )
-                            storage.saveTslProtocol(tslToSave)
-                        }
-                    } catch (_: Exception) {}
-                }
+                tryExtractAndSaveEmbeddedTsl(proto)
             }
 
             val enabledTslProtos = storage.loadEnabledTslProtocols()
@@ -574,70 +573,91 @@ class MqttAssistantViewModel(application: Application) : AndroidViewModel(applic
         }
     }
 
-    private var lastNetworkTransport: Int? = null
-    private var lastSwitchTimestamp: Long = 0L
+    @Volatile private var lastDefaultNetworkHandle: Long? = null
+    @Volatile private var hadNetworkLost: Boolean = false
 
     private fun registerNetworkCallback() {
         try {
             val cm = getApplication<Application>().getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-            val request = NetworkRequest.Builder()
-                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                .build()
+                ?: return
             val cb = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
-                    Log.d("MqttAssistantViewModel", "NetworkCallback: Internet restored, checking connection...")
-                    if (!serverConfig.value.isConnected && !isManualDisconnecting && serverConfig.value.autoReconnect) {
+                    val handle = network.networkHandle
+                    val prevHandle = lastDefaultNetworkHandle
+                    val networkChanged = prevHandle != null && prevHandle != handle
+                    val recoveredFromLoss = hadNetworkLost
+                    lastDefaultNetworkHandle = handle
+                    hadNetworkLost = false
+
+                    if (!networkChanged && !recoveredFromLoss) {
+                        return
+                    }
+                    val cfg = serverConfig.value
+                    if (isManualDisconnecting || !cfg.autoReconnect || brokerProfiles.value.isEmpty() || cfg.host.isBlank()) {
+                        return
+                    }
+
+                    if (networkChanged && cfg.isConnected) {
+                        Log.i("MqttAssistantViewModel", "Default network switched ($prevHandle -> $handle). Reconnecting to heal TCP socket...")
+                        viewModelScope.launch(Dispatchers.IO) {
+                            try {
+                                MqttClientManager.disconnect()
+                            } catch (_: Exception) {}
+                            withContext(Dispatchers.Main) {
+                                startAutoReconnectLoop(isImmediate = true)
+                            }
+                        }
+                    } else if (!cfg.isConnected) {
+                        Log.d("MqttAssistantViewModel", "Default network available/recovered ($handle), triggering reconnect...")
                         viewModelScope.launch(Dispatchers.Main) {
                             startAutoReconnectLoop(isImmediate = true)
                         }
                     }
                 }
 
-                override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
-                    val currentTransport = when {
-                        networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> NetworkCapabilities.TRANSPORT_WIFI
-                        networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> NetworkCapabilities.TRANSPORT_CELLULAR
-                        networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> NetworkCapabilities.TRANSPORT_ETHERNET
-                        else -> null
-                    }
-                    if (currentTransport != null && lastNetworkTransport != null && currentTransport != lastNetworkTransport) {
-                        val now = System.currentTimeMillis()
-                        // 2 秒防抖，防止网络震荡重复打断
-                        if (now - lastSwitchTimestamp > 2000L) {
-                            lastSwitchTimestamp = now
-                            Log.i("MqttAssistantViewModel", "Network transport switched ($lastNetworkTransport -> $currentTransport). Reconnecting to heal TCP half-open socket...")
-                            if (serverConfig.value.isConnected && !isManualDisconnecting && serverConfig.value.autoReconnect) {
-                                viewModelScope.launch(Dispatchers.IO) {
-                                    try {
-                                        MqttClientManager.disconnect()
-                                    } catch (_: Exception) {}
-                                    withContext(Dispatchers.Main) {
-                                        startAutoReconnectLoop(isImmediate = true)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if (currentTransport != null) {
-                        lastNetworkTransport = currentTransport
+                override fun onLost(network: Network) {
+                    if (lastDefaultNetworkHandle == null || network.networkHandle == lastDefaultNetworkHandle) {
+                        hadNetworkLost = true
                     }
                 }
             }
             networkCallback = cb
-            cm?.registerNetworkCallback(request, cb)
+            cm.registerDefaultNetworkCallback(cb)
         } catch (e: Exception) {
             Log.w("MqttAssistantViewModel", "Failed to register NetworkCallback", e)
+        }
+    }
+
+    /**
+     * 严格解码 MQTT 原始字节载荷：
+     * 非法 UTF-8 序列或包含二进制控制字符时自动回退为大写空格分隔十六进制，避免 \uFFFD 损坏二进制帧。
+     */
+    private fun decodeMqttPayload(bytes: ByteArray): String {
+        if (bytes.isEmpty()) return ""
+        return try {
+            val decoded = Charsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+                .decode(ByteBuffer.wrap(bytes))
+                .toString()
+            val hasBinaryControl = decoded.any { ch ->
+                val code = ch.code
+                (code < 0x20 && ch != '\t' && ch != '\n' && ch != '\r') || code == 0x7F
+            }
+            if (hasBinaryControl) {
+                bytes.joinToString(" ") { "%02X".format(it) }
+            } else {
+                decoded
+            }
+        } catch (_: CharacterCodingException) {
+            bytes.joinToString(" ") { "%02X".format(it) }
         }
     }
 
     private fun setupMqttCallbacks() {
         MqttClientManager.onMessageReceived = onMessage@ { topic, qos, payloadBytes, retain ->
             val timeStr = SimpleDateFormat("HH:mm:ss.SSS", Locale.getDefault()).format(Date())
-            val payloadString = try {
-                String(payloadBytes, Charsets.UTF_8)
-            } catch (e: Exception) {
-                payloadBytes.joinToString(" ") { "%02X".format(it) }
-            }
+            val payloadString = decodeMqttPayload(payloadBytes)
             val seqNumber = packetSeqCounter.incrementAndGet()
             val seq = "#%04d".format(seqNumber)
 
@@ -884,15 +904,28 @@ class MqttAssistantViewModel(application: Application) : AndroidViewModel(applic
         brokerProfiles.value = remaining
         storage.saveBrokerProfiles(remaining)
         if (remaining.isEmpty()) {
+            isManualDisconnecting = true
             activeBrokerId.value = ""
             storage.saveActiveBrokerId("")
-            serverConfig.update { it.copy(activeProfileId = "", host = "", isConnected = false) }
+            serverConfig.update {
+                it.copy(
+                    activeProfileId = "",
+                    host = "",
+                    port = 1883,
+                    username = "",
+                    password = "",
+                    isConnected = false
+                )
+            }
             reconnectJob?.cancel()
+            reconnectAttempt.value = 0
             reconnectCountdown.value = 0
             connectionState.value = MqttConnectionState.DISCONNECTED
             viewModelScope.launch {
                 MqttClientManager.disconnect()
             }
+            MqttBackgroundService.stopKeepAlive(getApplication())
+            isForegroundKeepAliveRunning.value = false
             showToast("已清空所有 Broker 节点，连接引擎已停止")
         } else if (isDeletingActive) {
             selectBroker(remaining.first().id)
@@ -910,8 +943,52 @@ class MqttAssistantViewModel(application: Application) : AndroidViewModel(applic
         publishTopic.value = preset.topic
         publishQos.value = preset.qos
         publishRetain.value = preset.retain
+        publishFormat.value = if (preset.isHex) "HEX" else "TEXT"
         publishPayload.value = preset.payload
         showToast("已载入预设: ${preset.name}")
+    }
+
+    /**
+     * 解析并校验待发布的载荷内容（支持 TEXT/UTF-8 与 HEX 模式，带宏变量替换）
+     * @return Pair(原始发送字节, 规范化展示文本)，若 HEX 格式非法则弹提示并返回 null
+     */
+    private fun parseAndValidatePublishPayload(rawPayload: String, isHexMode: Boolean): Pair<ByteArray, String>? {
+        val resolved = resolvePayloadMacros(rawPayload)
+        if (!isHexMode) {
+            return resolved.toByteArray(Charsets.UTF_8) to resolved
+        }
+        val trimmed = resolved.trim()
+        if (trimmed.isEmpty()) {
+            showToast("HEX 载荷格式错误，请输入合法的偶数位十六进制字节")
+            return null
+        }
+        val normalizedDelimiters = trimmed
+            .replace("\r", " ")
+            .replace("\n", " ")
+            .replace("\t", " ")
+            .replace(",", " ")
+            .replace("-", " ")
+        val tokens = normalizedDelimiters.split(" ").filter { it.isNotBlank() }
+        if (tokens.isEmpty()) {
+            showToast("HEX 载荷格式错误，请输入合法的偶数位十六进制字节")
+            return null
+        }
+        val cleanHexTokens = tokens.map { token ->
+            val stripped = if (token.startsWith("0x", ignoreCase = true)) token.substring(2) else token
+            if (stripped.isEmpty() || stripped.length % 2 != 0 || !stripped.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) {
+                showToast("HEX 载荷格式错误，请输入合法的偶数位十六进制字节")
+                return null
+            }
+            stripped
+        }
+        val joinedCleanHex = cleanHexTokens.joinToString("")
+        val bytes = com.example.engine.TslParseEngine.hexStringToBytes(joinedCleanHex)
+        if (bytes == null || bytes.isEmpty()) {
+            showToast("HEX 载荷格式错误，请输入合法的偶数位十六进制字节")
+            return null
+        }
+        val normalizedDisplay = bytes.joinToString(" ") { "%02X".format(it) }
+        return bytes to normalizedDisplay
     }
 
     /**
@@ -945,10 +1022,9 @@ class MqttAssistantViewModel(application: Application) : AndroidViewModel(applic
             showToast("发布失败: ${validation.errorMessage}")
             return
         }
+        val (payloadBytes, displayPayload) = parseAndValidatePublishPayload(preset.payload, preset.isHex) ?: return
 
         viewModelScope.launch {
-            val finalPayload = resolvePayloadMacros(preset.payload)
-            val payloadBytes = finalPayload.toByteArray(Charsets.UTF_8)
             val result = MqttClientManager.publish(
                 topic = preset.topic,
                 payload = payloadBytes,
@@ -967,7 +1043,7 @@ class MqttAssistantViewModel(application: Application) : AndroidViewModel(applic
                 topic = preset.topic,
                 qos = preset.qos,
                 timestamp = timeStr,
-                payload = finalPayload,
+                payload = displayPayload,
                 dotColorHex = dotColor
             )
             publishHistory.update { listOf(newHistory) + it }
@@ -979,7 +1055,7 @@ class MqttAssistantViewModel(application: Application) : AndroidViewModel(applic
                 qos = preset.qos,
                 packetSeq = "#%04d".format(seqNumber),
                 timestamp = SimpleDateFormat("HH:mm:ss.SSS", Locale.getDefault()).format(Date()),
-                payload = finalPayload,
+                payload = displayPayload,
                 devInfo = "PUB · ${payloadBytes.size}B" + if (result.isSuccess) " · 已送达" else " · 发送失败",
                 sizeText = "${payloadBytes.size}B",
                 category = preset.name.ifBlank { preset.topic.substringBefore('/') },
@@ -1039,7 +1115,8 @@ class MqttAssistantViewModel(application: Application) : AndroidViewModel(applic
             topic = publishTopic.value,
             qos = publishQos.value,
             retain = publishRetain.value,
-            payload = publishPayload.value
+            payload = publishPayload.value,
+            isHex = publishFormat.value.equals("HEX", ignoreCase = true)
         )
         publishPresets.update { listOf(newPreset) + it }
         storage.savePublishPresets(publishPresets.value)
@@ -1048,6 +1125,12 @@ class MqttAssistantViewModel(application: Application) : AndroidViewModel(applic
     }
 
     fun formatJson() {
+        if (publishFormat.value.equals("HEX", ignoreCase = true)) {
+            val (_, normalized) = parseAndValidatePublishPayload(publishPayload.value, isHexMode = true) ?: return
+            publishPayload.value = normalized
+            showToast("HEX 格式化成功")
+            return
+        }
         val current = publishPayload.value.trim()
         try {
             if (current.startsWith("{") && current.endsWith("}")) {
@@ -1077,12 +1160,12 @@ class MqttAssistantViewModel(application: Application) : AndroidViewModel(applic
             showToast("发布主题格式错误: ${validation.errorMessage}")
             return
         }
+        val isHexMode = publishFormat.value.equals("HEX", ignoreCase = true)
+        val (payloadBytes, displayPayload) = parseAndValidatePublishPayload(publishPayload.value, isHexMode) ?: return
 
         viewModelScope.launch {
             isPublishing.value = true
             publishFeedback.value = "正在发送报文..."
-            val finalPayload = resolvePayloadMacros(publishPayload.value)
-            val payloadBytes = finalPayload.toByteArray(Charsets.UTF_8)
             val result = MqttClientManager.publish(
                 topic = topic,
                 payload = payloadBytes,
@@ -1102,7 +1185,7 @@ class MqttAssistantViewModel(application: Application) : AndroidViewModel(applic
                 topic = topic,
                 qos = publishQos.value,
                 timestamp = timeStr,
-                payload = finalPayload.replace("\n", "").replace(" ", ""),
+                payload = if (isHexMode) displayPayload else displayPayload.replace("\n", "").replace(" ", ""),
                 dotColorHex = dotColor
             )
             publishHistory.update { listOf(newHistory) + it }
@@ -1115,7 +1198,7 @@ class MqttAssistantViewModel(application: Application) : AndroidViewModel(applic
                 qos = publishQos.value,
                 packetSeq = "#%04d".format(seqNumber),
                 timestamp = SimpleDateFormat("HH:mm:ss.SSS", Locale.getDefault()).format(Date()),
-                payload = finalPayload,
+                payload = displayPayload,
                 devInfo = "PUB · ${payloadBytes.size}B" + if (result.isSuccess) " · 已送达" else " · 发送失败",
                 sizeText = "${payloadBytes.size}B",
                 category = topic.substringBefore('/'),
@@ -1677,28 +1760,40 @@ class MqttAssistantViewModel(application: Application) : AndroidViewModel(applic
     }
 
     /**
-     * 极速秒级自动重连自愈引擎：
-     * 1. 首次掉线或外部网络恢复/切回前台时，0秒等待立即发起重连！毫秒级恢复长连接；
-     * 2. 后续重试阶梯退避：第2次等1秒，第3次等2秒，最大封顶仅3秒（彻底废除过去 5s/10s 漫长无谓等待！）。
+     * 自适应自动重连自愈引擎：
+     * 1. 首次掉线或外部网络恢复/切回前台时，isImmediate=true 则 0 秒立即发起重连；
+     * 2. 遵循用户配置的 reconnectIntervalSeconds 与 maxReconnectAttempts（0 表示不限次数）。
      */
     fun startAutoReconnectLoop(isImmediate: Boolean = false) {
-        if (!serverConfig.value.autoReconnect || isManualDisconnecting || brokerProfiles.value.isEmpty() || serverConfig.value.host.isBlank()) {
+        val cfg = serverConfig.value
+        if (!cfg.autoReconnect || isManualDisconnecting || brokerProfiles.value.isEmpty() || cfg.host.isBlank()) {
             reconnectJob?.cancel()
             reconnectCountdown.value = 0
             connectionState.value = MqttConnectionState.DISCONNECTED
             return
         }
+        val maxAttempts = cfg.maxReconnectAttempts
+        if (maxAttempts > 0 && reconnectAttempt.value >= maxAttempts) {
+            reconnectJob?.cancel()
+            reconnectCountdown.value = 0
+            connectionState.value = MqttConnectionState.DISCONNECTED
+            showToast("已达到最大重连次数 ($maxAttempts 次)，请检查网络或配置后手动重连")
+            return
+        }
+
         reconnectJob?.cancel()
         reconnectJob = viewModelScope.launch {
             connectionState.value = MqttConnectionState.RECONNECTING
-            reconnectAttempt.value += 1
+            val currentAttempt = reconnectAttempt.value + 1
+            reconnectAttempt.value = currentAttempt
 
-            val waitSec = if (isImmediate || reconnectAttempt.value <= 1) {
+            val baseInterval = serverConfig.value.reconnectIntervalSeconds.coerceAtLeast(1)
+            val waitSec = if (isImmediate && currentAttempt <= 1) {
                 0
-            } else when (reconnectAttempt.value) {
-                2 -> 1
-                3 -> 2
-                else -> 3
+            } else if (currentAttempt <= 1) {
+                (baseInterval / 2).coerceAtLeast(1)
+            } else {
+                baseInterval
             }
 
             if (waitSec > 0) {
@@ -1734,8 +1829,15 @@ class MqttAssistantViewModel(application: Application) : AndroidViewModel(applic
             } else {
                 connectionState.value = MqttConnectionState.DISCONNECTED
                 serverConfig.update { it.copy(isConnected = false) }
-                if (serverConfig.value.autoReconnect && !isManualDisconnecting && brokerProfiles.value.isNotEmpty() && serverConfig.value.host.isNotBlank()) {
-                    startAutoReconnectLoop(isImmediate = false)
+                val latestCfg = serverConfig.value
+                val limit = latestCfg.maxReconnectAttempts
+                if (latestCfg.autoReconnect && !isManualDisconnecting && brokerProfiles.value.isNotEmpty() && latestCfg.host.isNotBlank()) {
+                    if (limit > 0 && reconnectAttempt.value >= limit) {
+                        reconnectCountdown.value = 0
+                        showToast("已达到最大重连次数 ($limit 次)，自动重连已停止")
+                    } else {
+                        startAutoReconnectLoop(isImmediate = false)
+                    }
                 }
             }
         }
@@ -1965,8 +2067,14 @@ class MqttAssistantViewModel(application: Application) : AndroidViewModel(applic
     }
 
     fun updateReconnectInterval(secStr: String) {
-        val s = secStr.toIntOrNull()?.coerceIn(1, 60) ?: 5
+        val s = secStr.toIntOrNull() ?: 5
+        updateReconnectInterval(s)
+    }
+
+    fun updateReconnectInterval(seconds: Int) {
+        val s = seconds.coerceIn(1, 60)
         serverConfig.update { it.copy(reconnectIntervalSeconds = s) }
+        storage.saveReconnectInterval(s)
     }
 
     fun toggleBackgroundKeepAlive(context: Context) {
@@ -1989,6 +2097,7 @@ class MqttAssistantViewModel(application: Application) : AndroidViewModel(applic
         val next = !serverConfig.value.wakeLockEnabled
         serverConfig.update { it.copy(wakeLockEnabled = next) }
         storage.saveWakeLock(next)
+        // TODO(integrator): call MqttBackgroundService.syncWakeLockPolicy(getApplication()) after merge
         showToast(if (next) "已启用 CPU 唤醒锁 (WakeLock)" else "已停用 CPU 唤醒锁")
     }
 
@@ -2147,6 +2256,7 @@ class MqttAssistantViewModel(application: Application) : AndroidViewModel(applic
         isExportingConfig.value = true
         viewModelScope.launch(Dispatchers.IO) {
             try {
+                val allTsl = storage.loadAllTslProtocols()
                 val file = ConfigBackupHelper.exportConfigToJson(
                     context = context,
                     profiles = brokerProfiles.value,
@@ -2157,7 +2267,8 @@ class MqttAssistantViewModel(application: Application) : AndroidViewModel(applic
                     includeFilters = includeTopicFilters.value,
                     excludeFilters = excludeTopicFilters.value,
                     aiConfig = aiConfig.value,
-                    protocols = protocolKnowledgeList.value
+                    protocols = protocolKnowledgeList.value,
+                    tslProtocols = allTsl
                 )
                 withContext(Dispatchers.Main) {
                     isExportingConfig.value = false
@@ -2178,23 +2289,31 @@ class MqttAssistantViewModel(application: Application) : AndroidViewModel(applic
      * 生成配置口令并复制到系统剪贴板 (免找 JSON 文件，适合即时分享/换机克隆，含 AI 配置与协议库)
      */
     fun copyConfigToken(context: Context) {
-        try {
-            val token = ConfigBackupHelper.exportConfigToToken(
-                profiles = brokerProfiles.value,
-                activeId = activeBrokerId.value,
-                presets = publishPresets.value,
-                subs = subscriptions.value,
-                serverConfig = serverConfig.value,
-                includeFilters = includeTopicFilters.value,
-                excludeFilters = excludeTopicFilters.value,
-                aiConfig = aiConfig.value,
-                protocols = protocolKnowledgeList.value
-            )
-            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
-            cm.setPrimaryClip(android.content.ClipData.newPlainText("MQTT-Config-Token", token))
-            showToast("已复制全量配置口令！(含 AI 模型与协议知识库)")
-        } catch (e: Exception) {
-            showToast("生成口令失败: ${e.localizedMessage}")
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val allTsl = storage.loadAllTslProtocols()
+                val token = ConfigBackupHelper.exportConfigToToken(
+                    profiles = brokerProfiles.value,
+                    activeId = activeBrokerId.value,
+                    presets = publishPresets.value,
+                    subs = subscriptions.value,
+                    serverConfig = serverConfig.value,
+                    includeFilters = includeTopicFilters.value,
+                    excludeFilters = excludeTopicFilters.value,
+                    aiConfig = aiConfig.value,
+                    protocols = protocolKnowledgeList.value,
+                    tslProtocols = allTsl
+                )
+                withContext(Dispatchers.Main) {
+                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                    cm.setPrimaryClip(android.content.ClipData.newPlainText("MQTT-Config-Token", token))
+                    showToast("已复制全量配置口令！(含 AI 模型与协议知识库)")
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    showToast("生成口令失败: ${e.localizedMessage}")
+                }
+            }
         }
     }
 
@@ -2245,22 +2364,29 @@ class MqttAssistantViewModel(application: Application) : AndroidViewModel(applic
     }
 
     private suspend fun applyBackupData(backup: BackupData) {
+        val previousActiveTopics = subscriptions.value
+            .filter { it.isEnabled }
+            .map { it.topic.trim() }
+            .filter { it.isNotBlank() }
+            .toSet()
+
         // 1. 恢复 Broker 节点
-        if (backup.brokerProfiles.isNotEmpty()) {
+        if (backup.hasBrokerProfiles || backup.brokerProfiles.isNotEmpty()) {
             storage.saveBrokerProfiles(backup.brokerProfiles)
             brokerProfiles.value = backup.brokerProfiles
         }
 
         // 2. 恢复激活 Broker
-        val activeId = if (backup.activeBrokerId.isNotBlank() && backup.brokerProfiles.any { it.id == backup.activeBrokerId }) {
+        val currentProfiles = brokerProfiles.value
+        val activeId = if (backup.activeBrokerId.isNotBlank() && currentProfiles.any { it.id == backup.activeBrokerId }) {
             backup.activeBrokerId
         } else {
-            backup.brokerProfiles.firstOrNull()?.id ?: ""
+            currentProfiles.firstOrNull()?.id ?: ""
         }
         if (activeId.isNotBlank()) {
             storage.saveActiveBrokerId(activeId)
             activeBrokerId.value = activeId
-            val activeBroker = backup.brokerProfiles.find { it.id == activeId }
+            val activeBroker = currentProfiles.find { it.id == activeId }
             if (activeBroker != null) {
                 serverConfig.update {
                     it.copy(
@@ -2277,18 +2403,52 @@ class MqttAssistantViewModel(application: Application) : AndroidViewModel(applic
                     )
                 }
             }
+        } else if (backup.hasBrokerProfiles && backup.brokerProfiles.isEmpty()) {
+            isManualDisconnecting = true
+            storage.saveActiveBrokerId("")
+            activeBrokerId.value = ""
+            serverConfig.update {
+                it.copy(
+                    activeProfileId = "",
+                    host = "",
+                    port = 1883,
+                    username = "",
+                    password = "",
+                    isConnected = false
+                )
+            }
+            reconnectJob?.cancel()
+            reconnectAttempt.value = 0
+            reconnectCountdown.value = 0
+            connectionState.value = MqttConnectionState.DISCONNECTED
+            MqttClientManager.disconnect()
+            MqttBackgroundService.stopKeepAlive(getApplication())
+            isForegroundKeepAliveRunning.value = false
         }
 
         // 3. 恢复发布预设
-        if (backup.publishPresets.isNotEmpty()) {
+        if (backup.hasPublishPresets || backup.publishPresets.isNotEmpty()) {
             storage.savePublishPresets(backup.publishPresets)
             publishPresets.value = backup.publishPresets
         }
 
-        // 4. 恢复订阅条目
-        if (backup.subscriptions.isNotEmpty()) {
+        // 4. 恢复订阅条目并在已连接状态下清理已移除的旧订阅
+        var subscriptionsUpdated = false
+        if (backup.hasSubscriptions || backup.subscriptions.isNotEmpty()) {
             storage.saveSubscriptions(backup.subscriptions)
             subscriptions.value = backup.subscriptions
+            subscriptionsUpdated = true
+        }
+        if (subscriptionsUpdated && MqttClientManager.isConnected) {
+            val newActiveSubs = backup.subscriptions.filter { it.isEnabled && it.topic.isNotBlank() }
+            val newActiveTopics = newActiveSubs.map { it.topic.trim() }.toSet()
+            val removedTopics = previousActiveTopics - newActiveTopics
+            for (removedTopic in removedTopics) {
+                MqttClientManager.unsubscribe(removedTopic)
+            }
+            if (newActiveSubs.isNotEmpty()) {
+                MqttClientManager.subscribeBatch(newActiveSubs.map { it.topic to it.qos })
+            }
         }
 
         // 5. 恢复全局设置与过滤规则
@@ -2322,19 +2482,40 @@ class MqttAssistantViewModel(application: Application) : AndroidViewModel(applic
             )
         }
 
-        // 恢复 AI 智能体与大模型配置
+        // 6. 恢复 AI 智能体与大模型配置
         if (backup.aiConfig != null) {
             storage.saveAiConfig(backup.aiConfig)
             aiConfig.value = backup.aiConfig
         }
 
-        // 恢复硬件私有协议知识库
-        if (backup.protocolKnowledgeList.isNotEmpty()) {
+        // 7. 恢复硬件私有协议知识库与 TSL 物模型规则
+        if (backup.hasProtocolKnowledgeList) {
+            storage.loadAllProtocolKnowledge().forEach { storage.deleteProtocolKnowledge(it.id) }
             backup.protocolKnowledgeList.forEach { p ->
                 storage.saveProtocolKnowledge(p)
             }
-            protocolKnowledgeList.value = storage.loadAllProtocolKnowledge()
+        } else if (backup.protocolKnowledgeList.isNotEmpty()) {
+            backup.protocolKnowledgeList.forEach { p ->
+                storage.saveProtocolKnowledge(p)
+            }
         }
+
+        if (backup.hasTslProtocols) {
+            storage.loadAllTslProtocols().forEach { storage.deleteTslProtocol(it.id) }
+            if (backup.tslProtocols.isNotEmpty()) {
+                storage.saveTslProtocols(backup.tslProtocols)
+            }
+        } else if (backup.protocolKnowledgeList.isNotEmpty()) {
+            backup.protocolKnowledgeList.forEach { p ->
+                tryExtractAndSaveEmbeddedTsl(p)
+            }
+        }
+
+        val refreshedKnowledge = storage.loadAllProtocolKnowledge()
+        val refreshedTsl = storage.loadEnabledTslProtocols()
+        protocolKnowledgeList.value = refreshedKnowledge
+        tslProtocols.value = refreshedTsl
+        reparseAllLivePacketsWithTsl()
 
         refreshStorageStats()
 
@@ -2343,9 +2524,12 @@ class MqttAssistantViewModel(application: Application) : AndroidViewModel(applic
             val extraInfo = buildString {
                 if (backup.aiConfig != null) append("、AI大模型配置")
                 if (backup.protocolKnowledgeList.isNotEmpty()) append("、${backup.protocolKnowledgeList.size} 条硬件协议")
+                if (backup.tslProtocols.isNotEmpty()) append("、${backup.tslProtocols.size} 条 TSL 物模型")
             }
             showToast("配置恢复成功：已恢复 ${backup.brokerProfiles.size} 个节点、${backup.publishPresets.size} 条预设、${backup.subscriptions.size} 条订阅$extraInfo")
-            if (serverConfig.value.autoReconnect || serverConfig.value.isConnected) {
+            if (brokerProfiles.value.isNotEmpty() && serverConfig.value.host.isNotBlank() &&
+                (serverConfig.value.autoReconnect || serverConfig.value.isConnected)
+            ) {
                 connectToBroker()
             }
         }
@@ -2544,16 +2728,22 @@ class MqttAssistantViewModel(application: Application) : AndroidViewModel(applic
         if (currentSessionId.value == sessionId) return
         stopAiResponse()
         currentSessionId.value = sessionId
+        aiMessages.value = emptyList()
         viewModelScope.launch(Dispatchers.IO) {
             val msgs = storage.loadAiMessages(sessionId, 100)
             withContext(Dispatchers.Main) {
-                aiMessages.value = msgs
+                if (currentSessionId.value == sessionId) {
+                    aiMessages.value = msgs
+                }
             }
         }
     }
 
     fun deleteAiSession(sessionId: String) {
-        stopAiResponse()
+        val isDeletingCurrent = currentSessionId.value == sessionId
+        if (isDeletingCurrent) {
+            stopAiResponse()
+        }
         viewModelScope.launch(Dispatchers.IO) {
             storage.deleteAiSession(sessionId)
             var remaining = storage.loadAllAiSessions()
@@ -2562,13 +2752,20 @@ class MqttAssistantViewModel(application: Application) : AndroidViewModel(applic
                 storage.saveAiSession(fresh)
                 remaining = listOf(fresh)
             }
-            val targetActiveId = if (currentSessionId.value == sessionId) remaining.first().id else currentSessionId.value
-            val msgs = storage.loadAiMessages(targetActiveId, 100)
-            withContext(Dispatchers.Main) {
-                aiSessions.value = remaining
-                currentSessionId.value = targetActiveId
-                aiMessages.value = msgs
-                showToast("已删除该会话")
+            if (isDeletingCurrent) {
+                val targetActiveId = remaining.first().id
+                val msgs = storage.loadAiMessages(targetActiveId, 100)
+                withContext(Dispatchers.Main) {
+                    aiSessions.value = remaining
+                    currentSessionId.value = targetActiveId
+                    aiMessages.value = msgs
+                    showToast("已删除该会话")
+                }
+            } else {
+                withContext(Dispatchers.Main) {
+                    aiSessions.value = remaining
+                    showToast("已删除该会话")
+                }
             }
         }
     }
@@ -2651,10 +2848,13 @@ class MqttAssistantViewModel(application: Application) : AndroidViewModel(applic
             isThinking = true
         )
         aiMessages.update { it + initialAssistantMsg }
+        val historySnapshot = aiMessages.value.dropLast(1)
         isAiResponding.value = true
         currentAiThinkingText.value = ""
         currentAiActionStatus.value = "🤖 正在理解意图..."
 
+        val token = aiRequestToken.incrementAndGet()
+        val targetSessionId = activeSessionId
         aiJob?.cancel()
         aiJob = viewModelScope.launch(Dispatchers.IO) {
             val contentAccumulator = StringBuilder()
@@ -2676,8 +2876,9 @@ class MqttAssistantViewModel(application: Application) : AndroidViewModel(applic
             try {
                 aiAgentClient.chatStream(
                     config = aiConfig.value,
-                    conversationHistory = aiMessages.value.dropLast(1),
-                    onChunk = { delta, isThinking ->
+                    conversationHistory = historySnapshot,
+                    onChunk = onChunk@{ delta, isThinking ->
+                        if (token != aiRequestToken.get() || targetSessionId != currentSessionId.value) return@onChunk
                         if (isThinking) {
                             reasoningAccumulator.append(delta)
                             currentAiThinkingText.value = reasoningAccumulator.toString()
@@ -2705,10 +2906,12 @@ class MqttAssistantViewModel(application: Application) : AndroidViewModel(applic
                             }
                         }
                     },
-                    onToolAction = { actionText ->
+                    onToolAction = onToolAction@{ actionText ->
+                        if (token != aiRequestToken.get() || targetSessionId != currentSessionId.value) return@onToolAction
                         currentAiActionStatus.value = actionText
                     },
-                    onError = { errorText ->
+                    onError = onError@{ errorText ->
+                        if (token != aiRequestToken.get() || targetSessionId != currentSessionId.value) return@onError
                         val finalError = if (contentAccumulator.isNotEmpty()) "${contentAccumulator}\n\n⚠️ $errorText" else "⚠️ $errorText"
                         val errorMsg = AiChatMessage(
                             id = assistantMsgId,
@@ -2728,7 +2931,8 @@ class MqttAssistantViewModel(application: Application) : AndroidViewModel(applic
                         currentAiThinkingText.value = ""
                         checkAndTriggerNextPendingAiMessage()
                     },
-                    onComplete = { fullContent, reasoningContent ->
+                    onComplete = onComplete@{ fullContent, reasoningContent ->
+                        if (token != aiRequestToken.get() || targetSessionId != currentSessionId.value) return@onComplete
                         val finalMsg = AiChatMessage(
                             id = assistantMsgId,
                             sessionId = activeSessionId,
@@ -2748,6 +2952,19 @@ class MqttAssistantViewModel(application: Application) : AndroidViewModel(applic
                         currentAiActionStatus.value = ""
                         currentAiThinkingText.value = ""
                         checkAndTriggerNextPendingAiMessage()
+                    },
+                    onStepStreamReset = onStepStreamReset@{
+                        if (token != aiRequestToken.get() || targetSessionId != currentSessionId.value) return@onStepStreamReset
+                        contentAccumulator.setLength(0)
+                        reasoningAccumulator.setLength(0)
+                        currentAiThinkingText.value = ""
+                        aiMessages.update { list ->
+                            list.map {
+                                if (it.id == assistantMsgId) {
+                                    it.copy(content = "", reasoningContent = "", isThinking = true)
+                                } else it
+                            }
+                        }
                     }
                 )
             } finally {
@@ -2765,25 +2982,37 @@ class MqttAssistantViewModel(application: Application) : AndroidViewModel(applic
         val queue = pendingAiPromptQueue.value
         if (queue.isNotEmpty()) {
             val nextPrompt = queue.first()
+            val scheduledSessionId = currentSessionId.value
             pendingAiPromptQueue.update { it.drop(1) }
             viewModelScope.launch(Dispatchers.Main) {
                 delay(300)
-                executeAiMessage(nextPrompt, isRetry = false)
+                if (currentSessionId.value == scheduledSessionId && !isAiResponding.value) {
+                    executeAiMessage(nextPrompt, isRetry = false)
+                }
             }
         }
     }
 
     fun stopAiResponse() {
+        aiRequestToken.incrementAndGet()
         aiJob?.cancel()
-        // 若当前有正在生成的草稿消息，将其标记为完成并落库保存已生成部分
+        aiJob = null
+        // 若当前有正在生成的草稿消息，将其标记为完成并异步落库保存已生成部分
         val lastMsg = aiMessages.value.lastOrNull()
         if (lastMsg != null && lastMsg.role == "assistant" && (lastMsg.isThinking || isAiResponding.value)) {
             val stoppedContent = if (lastMsg.content.isNotBlank()) lastMsg.content else "（已手动停止生成）"
-            val stoppedMsg = lastMsg.copy(content = stoppedContent, isThinking = false)
+            val stoppedReasoning = lastMsg.reasoningContent.ifBlank { currentAiThinkingText.value }
+            val stoppedMsg = lastMsg.copy(
+                content = stoppedContent,
+                reasoningContent = stoppedReasoning,
+                isThinking = false
+            )
             aiMessages.update { list ->
                 list.map { if (it.id == lastMsg.id) stoppedMsg else it }
             }
-            storage.saveAiMessage(stoppedMsg)
+            viewModelScope.launch(Dispatchers.IO) {
+                storage.saveAiMessage(stoppedMsg)
+            }
         }
         isAiResponding.value = false
         currentAiActionStatus.value = ""
@@ -2807,7 +3036,9 @@ class MqttAssistantViewModel(application: Application) : AndroidViewModel(applic
     }
 
     fun clearAiMessages() {
+        aiRequestToken.incrementAndGet()
         aiJob?.cancel()
+        aiJob = null
         isAiResponding.value = false
         currentAiActionStatus.value = ""
         currentAiThinkingText.value = ""
@@ -2828,6 +3059,33 @@ class MqttAssistantViewModel(application: Application) : AndroidViewModel(applic
         showToast("AI 模型配置已保存")
     }
 
+    /**
+     * 若 ProtocolKnowledge 的描述中包含合法 TSL 物模型 JSON，将其提取并持久化至 TSL 引擎库
+     */
+    private fun tryExtractAndSaveEmbeddedTsl(proto: ProtocolKnowledge): Boolean {
+        val descStr = proto.description.trim()
+        if (!descStr.startsWith("{")) return false
+        return try {
+            val json = JSONObject(descStr)
+            if (json.has("fields")) {
+                val parsed = com.example.model.TslProtocol.fromJson(json)
+                val finalTopic = proto.topicFilter.ifBlank { parsed.matchTopic }
+                val finalName = proto.name.ifBlank { parsed.name }
+                val tslToSave = parsed.copy(
+                    id = proto.id.ifBlank { parsed.id },
+                    name = finalName,
+                    matchTopic = finalTopic
+                )
+                storage.saveTslProtocol(tslToSave)
+                true
+            } else {
+                false
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     fun saveProtocolKnowledge(item: ProtocolKnowledge) {
         val updated = item.copy(createdAt = System.currentTimeMillis())
         val currentList = protocolKnowledgeList.value.toMutableList()
@@ -2841,22 +3099,13 @@ class MqttAssistantViewModel(application: Application) : AndroidViewModel(applic
         viewModelScope.launch(Dispatchers.IO) {
             storage.saveProtocolKnowledge(updated)
             // 如果用户编辑或录入的内容是合法 TSL 物模型 JSON，深度联动同步到底层微秒级解析引擎
-            try {
-                val json = JSONObject(updated.description.trim())
-                if (json.has("fields")) {
-                    val tsl = com.example.model.TslProtocol.fromJson(json).copy(
-                        id = updated.id,
-                        name = updated.name.ifBlank { json.optString("name", "未命名物模型") },
-                        matchTopic = updated.topicFilter.ifBlank { json.optString("matchTopic", "") }
-                    )
-                    storage.saveTslProtocol(tsl)
-                    val updatedTsl = storage.loadEnabledTslProtocols()
-                    withContext(Dispatchers.Main) {
-                        tslProtocols.value = updatedTsl
-                        reparseAllLivePacketsWithTsl()
-                    }
+            if (tryExtractAndSaveEmbeddedTsl(updated)) {
+                val updatedTsl = storage.loadEnabledTslProtocols()
+                withContext(Dispatchers.Main) {
+                    tslProtocols.value = updatedTsl
+                    reparseAllLivePacketsWithTsl()
                 }
-            } catch (_: Exception) { }
+            }
         }
         showToast("协议规则已保存至知识库")
     }
@@ -2872,21 +3121,7 @@ class MqttAssistantViewModel(application: Application) : AndroidViewModel(applic
                     jsonResult.protocols.forEach { p ->
                         storage.saveProtocolKnowledge(p)
                         // 双重保障：若某条 ProtocolKnowledge 含有合法 TSL 物模型，同步写入 tsl_protocols
-                        val descStr = p.description.trim()
-                        if (descStr.startsWith("{") && (descStr.contains("\"fields\"") || descStr.contains("'fields'"))) {
-                            try {
-                                val json = JSONObject(descStr)
-                                if (json.has("fields")) {
-                                    val parsed = com.example.model.TslProtocol.fromJson(json)
-                                    val tsl = parsed.copy(
-                                        id = p.id,
-                                        name = p.name.ifBlank { parsed.name },
-                                        matchTopic = p.topicFilter.ifBlank { parsed.matchTopic }
-                                    )
-                                    storage.saveTslProtocol(tsl)
-                                }
-                            } catch (_: Exception) {}
-                        }
+                        tryExtractAndSaveEmbeddedTsl(p)
                     }
                 }
                 if (jsonResult.tslProtocols.isNotEmpty()) {
@@ -2931,7 +3166,7 @@ class MqttAssistantViewModel(application: Application) : AndroidViewModel(applic
             if (lines.isNotEmpty()) {
                 val firstLine = lines.first().removePrefix("#").removePrefix("【").removeSuffix("】").trim()
                 val topicLine = lines.find { it.contains("topic:", ignoreCase = true) || it.contains("主题:", ignoreCase = true) }
-                val topic = topicLine?.substringAfter(":")?.trim()?.ifBlank { "+/+#" } ?: "+/+#"
+                val topic = topicLine?.substringAfter(":")?.trim()?.ifBlank { "#" } ?: "#"
                 val proto = ProtocolKnowledge(
                     id = java.util.UUID.randomUUID().toString(),
                     name = if (firstLine.length in 1..25) firstLine else "导入协议 ${index + 1}",
@@ -2946,7 +3181,7 @@ class MqttAssistantViewModel(application: Application) : AndroidViewModel(applic
         if (newProtocols.isEmpty()) {
             val single = ProtocolKnowledge(
                 name = "设备协议规则",
-                topicFilter = "+/+#",
+                topicFilter = "#",
                 description = rawText.trim(),
                 createdAt = currentTime
             )
@@ -3115,6 +3350,7 @@ class MqttAssistantViewModel(application: Application) : AndroidViewModel(applic
 
     // --- 场景 1: 单条报文 AI 结构化透视与逆向反推 ---
     fun inspectPacketWithAi(packet: MqttLogPacket) {
+        val inspectToken = packetInspectToken.incrementAndGet()
         inspectingPacket.value = packet
         isPacketInspecting.value = true
         packetInspectionResult.value = ""
@@ -3125,8 +3361,10 @@ class MqttAssistantViewModel(application: Application) : AndroidViewModel(applic
             val cfg = aiConfig.value
             if (cfg.apiKey.isBlank()) {
                 withContext(Dispatchers.Main) {
-                    packetInspectionResult.value = "⚠️ 未配置 AI 模型 API Key。请在「设置 - AI 大模型设置」中配置 API Key 后再使用 AI 分析功能。"
-                    isPacketInspecting.value = false
+                    if (inspectToken == packetInspectToken.get()) {
+                        packetInspectionResult.value = "⚠️ 未配置 AI 模型 API Key。请在「设置 - AI 大模型设置」中配置 API Key 后再使用 AI 分析功能。"
+                        isPacketInspecting.value = false
+                    }
                 }
                 return@launch
             }
@@ -3190,7 +3428,8 @@ class MqttAssistantViewModel(application: Application) : AndroidViewModel(applic
             aiAgentClient.chatStream(
                 config = cfg,
                 conversationHistory = tempHistory,
-                onChunk = { delta, isThinking ->
+                onChunk = onChunk@{ delta, isThinking ->
+                    if (inspectToken != packetInspectToken.get()) return@onChunk
                     if (isThinking) {
                         packetInspectionThinking.value += delta
                     } else {
@@ -3198,18 +3437,38 @@ class MqttAssistantViewModel(application: Application) : AndroidViewModel(applic
                     }
                 },
                 onToolAction = { _ -> },
-                onError = { err ->
+                onError = onError@{ err ->
+                    if (inspectToken != packetInspectToken.get()) return@onError
                     packetInspectionResult.value = "AI 分析失败: $err"
                     isPacketInspecting.value = false
                 },
-                onComplete = { _, _ ->
+                onComplete = onComplete@{ finalAnswer, finalReasoning ->
+                    if (inspectToken != packetInspectToken.get()) return@onComplete
+                    if (packetInspectionResult.value.isBlank() && finalAnswer.isNotBlank()) {
+                        val cleaned = finalAnswer.trim()
+                        if (cleaned != "null") {
+                            packetInspectionResult.value = cleaned
+                        }
+                    }
+                    if (packetInspectionThinking.value.isBlank() && finalReasoning.isNotBlank()) {
+                        val cleanedReasoning = finalReasoning.trim()
+                        if (cleanedReasoning != "null") {
+                            packetInspectionThinking.value = cleanedReasoning
+                        }
+                    }
                     isPacketInspecting.value = false
+                },
+                onStepStreamReset = onStepStreamReset@{
+                    if (inspectToken != packetInspectToken.get()) return@onStepStreamReset
+                    packetInspectionResult.value = ""
+                    packetInspectionThinking.value = ""
                 }
             )
         }
     }
 
     fun dismissPacketInspection() {
+        packetInspectToken.incrementAndGet()
         packetInspectJob?.cancel()
         packetInspectJob = null
         inspectingPacket.value = null

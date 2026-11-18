@@ -21,8 +21,8 @@ object ContextCompactor {
     /**
      * 针对中英文、代码、SQL 与 JSON 载荷的高效加权 Token 估算器
      */
-    fun estimateTokens(text: String): Int {
-        if (text.isEmpty()) return 0
+    fun estimateTokens(text: String?): Int {
+        if (text.isNullOrEmpty()) return 0
         var tokens = 0.0
         for (char in text) {
             val code = char.code
@@ -42,6 +42,10 @@ object ContextCompactor {
         return Math.ceil(tokens).toInt().coerceAtLeast(1)
     }
 
+    private fun safeOptString(obj: JSONObject, key: String): String {
+        return if (obj.isNull(key)) "" else obj.optString(key, "")
+    }
+
     /**
      * 计算当前即将发送的完整请求消息列表的预估总 Token 数
      */
@@ -49,8 +53,8 @@ object ContextCompactor {
         var total = 0
         for (i in 0 until messages.length()) {
             val item = messages.optJSONObject(i) ?: continue
-            val role = item.optString("role", "")
-            val content = item.optString("content", "")
+            val role = safeOptString(item, "role")
+            val content = safeOptString(item, "content")
             val toolCalls = item.optJSONArray("tool_calls")
             total += 4 // 消息外壳开销
             total += estimateTokens(role)
@@ -67,12 +71,139 @@ object ContextCompactor {
      */
     fun isOverThreshold(estimatedTokens: Int, config: AiAgentConfig): Boolean {
         val window = config.contextWindow.coerceAtLeast(4096)
-        val thresholdLimit = (window * config.compactionThreshold).toInt()
+        val ratio = config.compactionThreshold.takeIf { !it.isNaN() }?.coerceIn(0.1, 0.95) ?: 0.7
+        val thresholdLimit = (window * ratio).toInt()
         val isOver = estimatedTokens >= thresholdLimit
         if (isOver) {
-            Log.i(TAG, "上下文水位告警: 当前已消耗 ~$estimatedTokens tokens, 超过上限 $thresholdLimit (70% of $window)，触发自动压缩！")
+            Log.i(TAG, "上下文水位告警: 当前已消耗 ~$estimatedTokens tokens, 超过上限 $thresholdLimit (${(ratio * 100).toInt()}% of $window)，触发自动压缩！")
         }
         return isOver
+    }
+
+    /**
+     * 计算安全的历史/近期消息切分索引，严格保证：
+     * 1. recentMessages 绝不以 role == "tool" 开头（防止孤立 tool 触发 HTTP 400）；
+     * 2. 绝不将带有 tool_calls 的 assistant 消息与其后续的 tool 响应拆散；
+     * 3. 若回退至索引 <= 0 导致 olderMessages 为空，则向前越过该整段 tool 块。
+     */
+    private fun findSafeSplitIndex(messages: List<JSONObject>, targetKeepCount: Int): Int {
+        if (messages.isEmpty()) return 0
+        val initialIdx = (messages.size - targetKeepCount).coerceIn(0, messages.size)
+        var idx = initialIdx
+
+        if (idx < messages.size && safeOptString(messages[idx], "role") == "tool") {
+            while (idx > 0 && safeOptString(messages[idx], "role") == "tool") {
+                idx--
+            }
+            // 若回退到首条非系统消息 (index 0) 导致 olderMessages 为空，改为向前跳过整个 tool 块
+            if (idx <= 0) {
+                idx = initialIdx
+                while (idx < messages.size && safeOptString(messages[idx], "role") == "tool") {
+                    idx++
+                }
+            }
+        }
+
+        // 若切分点恰好把 olderMessages 末尾留成“带 tool_calls 的 assistant”但后面本没有可拆分的 tool（防异常脏历史）
+        // 或确保 recentMessages 起始绝不是 tool
+        while (idx < messages.size && safeOptString(messages[idx], "role") == "tool") {
+            idx++
+        }
+
+        return idx
+    }
+
+    /**
+     * 将压缩摘要合并入单一开头的 system 消息，避免生成两条连续 role="system" 引发代理 400 报错
+     */
+    private fun buildMergedSystemMessage(baseSystemContent: String, summaryText: String): JSONObject {
+        val mergedContent = if (baseSystemContent.isNotBlank()) {
+            "$baseSystemContent\n\n$summaryText"
+        } else {
+            summaryText
+        }
+        return JSONObject().apply {
+            put("role", "system")
+            put("content", mergedContent)
+        }
+    }
+
+    /**
+     * 共用压缩引擎：基于安全切分点将早期对话提炼为事实摘要，并与顶层 system prompt 合并为单一 system 消息
+     */
+    private fun compactNonSystemMessages(
+        baseSystemContent: String,
+        nonSystemMessages: List<JSONObject>,
+        targetKeepCount: Int,
+        isReActMode: Boolean
+    ): JSONArray? {
+        val splitIdx = findSafeSplitIndex(nonSystemMessages, targetKeepCount)
+        if (splitIdx <= 0 || splitIdx >= nonSystemMessages.size) {
+            return null
+        }
+
+        val olderMessages = nonSystemMessages.subList(0, splitIdx)
+        val recentMessages = nonSystemMessages.subList(splitIdx, nonSystemMessages.size)
+
+        val summaryBuilder = StringBuilder()
+        if (isReActMode) {
+            summaryBuilder.append("【系统自动记忆压缩：以下为早期 ReAct 推理中提炼的关键已知事实与观测数据】\n")
+            for (m in olderMessages) {
+                val role = safeOptString(m, "role")
+                val content = safeOptString(m, "content")
+                when (role) {
+                    "user" -> summaryBuilder.append("• 用户目标: \"${content.take(100)}\"\n")
+                    "assistant" -> {
+                        if (content.isNotBlank()) {
+                            summaryBuilder.append("• 推理中间结论: ${content.take(120)}\n")
+                        }
+                        val tools = m.optJSONArray("tool_calls")
+                        if (tools != null && tools.length() > 0) {
+                            summaryBuilder.append("• 已执行工具数: ${tools.length()} 项\n")
+                        }
+                    }
+                    "tool" -> {
+                        val preview = if (content.length > 150) content.take(150) + "..." else content
+                        summaryBuilder.append("• 工具观测(Observation): $preview\n")
+                    }
+                }
+            }
+        } else {
+            summaryBuilder.append("【系统自动记忆压缩：以下为早期会话提炼的关键已知事实与数据摘要】\n")
+            var userQueryIndex = 1
+            for (m in olderMessages) {
+                val role = safeOptString(m, "role")
+                val content = safeOptString(m, "content")
+                when (role) {
+                    "user" -> {
+                        summaryBuilder.append("• 早期指令 $userQueryIndex: \"$content\"\n")
+                        userQueryIndex++
+                    }
+                    "assistant" -> {
+                        if (content.isNotBlank()) {
+                            val concise = if (content.length > 160) content.take(160) + "..." else content
+                            summaryBuilder.append("  ↳ 回复结论: $concise\n")
+                        }
+                    }
+                    "tool" -> {
+                        val toolSummary = if (content.length > 200) {
+                            "${content.take(180)}... (已由系统紧凑压缩为环境背景)"
+                        } else {
+                            content
+                        }
+                        summaryBuilder.append("  ↳ 工具执行事实: $toolSummary\n")
+                    }
+                }
+            }
+        }
+
+        val compactedArray = JSONArray()
+        // 单一开头 system 消息（合并原 system prompt 与压缩摘要）
+        compactedArray.put(buildMergedSystemMessage(baseSystemContent, summaryBuilder.toString().trimEnd()))
+        for (recent in recentMessages) {
+            compactedArray.put(recent)
+        }
+        return compactedArray
     }
 
     /**
@@ -87,23 +218,17 @@ object ContextCompactor {
         historyList: List<AiChatMessage>,
         config: AiAgentConfig
     ): JSONArray {
-        val messagesJson = JSONArray()
-
-        // 1. System Prompt (永久保留)
-        messagesJson.put(
-            JSONObject().apply {
-                put("role", "system")
-                put("content", systemContent)
-            }
-        )
-
-        if (historyList.isEmpty()) {
-            return messagesJson
-        }
-
-        // 2. 初步装配全部历史消息计算总水位
+        val systemBuilder = StringBuilder(systemContent.trim())
         val rawMessages = mutableListOf<JSONObject>()
+
         for (msg in historyList) {
+            if (msg.role == "system") {
+                if (msg.content.isNotBlank()) {
+                    if (systemBuilder.isNotEmpty()) systemBuilder.append("\n\n")
+                    systemBuilder.append(msg.content.trim())
+                }
+                continue
+            }
             val obj = JSONObject().apply {
                 put("role", msg.role)
                 put("content", msg.content)
@@ -119,74 +244,35 @@ object ContextCompactor {
             rawMessages.add(obj)
         }
 
+        // 防御极端损坏的历史以孤立 tool 开头
+        while (rawMessages.isNotEmpty() && safeOptString(rawMessages.first(), "role") == "tool") {
+            rawMessages.removeAt(0)
+        }
+
+        val mergedSystemContent = systemBuilder.toString()
         val fullArray = JSONArray().apply {
-            put(JSONObject().apply { put("role", "system"); put("content", systemContent) })
+            put(JSONObject().apply {
+                put("role", "system")
+                put("content", mergedSystemContent)
+            })
             rawMessages.forEach { put(it) }
         }
 
-        val totalTokens = calculateMessagesTokens(fullArray)
+        if (rawMessages.isEmpty()) {
+            return fullArray
+        }
 
-        // 若未达到 70% 水位，直接原样使用全部历史
+        val totalTokens = calculateMessagesTokens(fullArray)
         if (!isOverThreshold(totalTokens, config)) {
             return fullArray
         }
 
-        // 3. 超标 70%：启动语义精炼与记忆压缩
-        // 策略：保留最近 2 轮活跃问答 (约 4~6 条消息)，将早期的所有对话与大体量工具 Observation 折叠为结构化事实记忆
-        val keepCount = 4.coerceAtMost(rawMessages.size)
-        val olderMessages = rawMessages.subList(0, rawMessages.size - keepCount)
-        val recentMessages = rawMessages.subList(rawMessages.size - keepCount, rawMessages.size)
-
-        val summaryBuilder = StringBuilder()
-        summaryBuilder.append("【系统自动记忆压缩：以下为早期会话提炼的关键已知事实与数据摘要】\n")
-
-        var userQueryIndex = 1
-        for (m in olderMessages) {
-            val role = m.optString("role")
-            val content = m.optString("content")
-            when (role) {
-                "user" -> {
-                    summaryBuilder.append("• 早期指令 $userQueryIndex: \"$content\"\n")
-                    userQueryIndex++
-                }
-                "assistant" -> {
-                    if (content.isNotBlank()) {
-                        // 截取核心结论部分
-                        val concise = if (content.length > 160) content.take(160) + "..." else content
-                        summaryBuilder.append("  ↳ 回复结论: $concise\n")
-                    }
-                }
-                "tool" -> {
-                    // 工具返回数据通常极大，提炼其简述以节省 90% 以上 Token
-                    val toolSummary = if (content.length > 200) {
-                        "${content.take(180)}... (已由系统紧凑压缩为环境背景)"
-                    } else {
-                        content
-                    }
-                    summaryBuilder.append("  ↳ 工具执行事实: $toolSummary\n")
-                }
-            }
-        }
-
-        val compactedArray = JSONArray()
-        // 1. 永久系统 Prompt
-        compactedArray.put(
-            JSONObject().apply {
-                put("role", "system")
-                put("content", systemContent)
-            }
-        )
-        // 2. 注入精炼后的早期事实记忆块
-        compactedArray.put(
-            JSONObject().apply {
-                put("role", "system")
-                put("content", summaryBuilder.toString())
-            }
-        )
-        // 3. 保留最近活跃对话
-        for (recent in recentMessages) {
-            compactedArray.put(recent)
-        }
+        val compactedArray = compactNonSystemMessages(
+            baseSystemContent = mergedSystemContent,
+            nonSystemMessages = rawMessages,
+            targetKeepCount = 4.coerceAtMost(rawMessages.size),
+            isReActMode = false
+        ) ?: return fullArray
 
         val compactedTokens = calculateMessagesTokens(compactedArray)
         Log.i(TAG, "上下文压缩完成: Token 占用从 ~$totalTokens 缩减至 ~$compactedTokens (回落至安全水位)")
@@ -206,48 +292,29 @@ object ContextCompactor {
             return currentMessages
         }
 
-        val systemPromptObj = currentMessages.optJSONObject(0) ?: return currentMessages
+        val systemBuilder = StringBuilder()
         val rawList = mutableListOf<JSONObject>()
-        for (i in 1 until currentMessages.length()) {
-            currentMessages.optJSONObject(i)?.let { rawList.add(it) }
-        }
-
-        val keepCount = 3.coerceAtMost(rawList.size)
-        val olderMessages = rawList.subList(0, rawList.size - keepCount)
-        val recentMessages = rawList.subList(rawList.size - keepCount, rawList.size)
-
-        val summaryBuilder = StringBuilder()
-        summaryBuilder.append("【系统自动记忆压缩：以下为早期 ReAct 推理中提炼的关键已知事实与观测数据】\n")
-        for (m in olderMessages) {
-            val role = m.optString("role")
-            val content = m.optString("content")
-            when (role) {
-                "user" -> summaryBuilder.append("• 用户目标: \"${content.take(100)}\"\n")
-                "assistant" -> {
-                    if (content.isNotBlank() && content != "null") {
-                        summaryBuilder.append("• 推理中间结论: ${content.take(120)}\n")
-                    }
-                    val tools = m.optJSONArray("tool_calls")
-                    if (tools != null && tools.length() > 0) {
-                        summaryBuilder.append("• 已执行工具数: ${tools.length()} 项\n")
-                    }
+        for (i in 0 until currentMessages.length()) {
+            val obj = currentMessages.optJSONObject(i) ?: continue
+            if (safeOptString(obj, "role") == "system") {
+                val sysText = safeOptString(obj, "content").trim()
+                if (sysText.isNotBlank()) {
+                    if (systemBuilder.isNotEmpty()) systemBuilder.append("\n\n")
+                    systemBuilder.append(sysText)
                 }
-                "tool" -> {
-                    val preview = if (content.length > 150) content.take(150) + "..." else content
-                    summaryBuilder.append("• 工具观测(Observation): $preview\n")
-                }
+            } else {
+                rawList.add(obj)
             }
         }
 
-        val compacted = JSONArray()
-        compacted.put(systemPromptObj)
-        compacted.put(JSONObject().apply {
-            put("role", "system")
-            put("content", summaryBuilder.toString())
-        })
-        for (recent in recentMessages) {
-            compacted.put(recent)
-        }
+        if (rawList.isEmpty()) return currentMessages
+
+        val compacted = compactNonSystemMessages(
+            baseSystemContent = systemBuilder.toString(),
+            nonSystemMessages = rawList,
+            targetKeepCount = 3.coerceAtMost(rawList.size),
+            isReActMode = true
+        ) ?: return currentMessages
 
         val newTokens = calculateMessagesTokens(compacted)
         Log.i(TAG, "ReAct 活跃上下文压缩完成: ~$totalTokens tokens -> ~$newTokens tokens")

@@ -52,7 +52,8 @@ data class PublishPreset(
     val topic: String,
     val qos: Int,
     val retain: Boolean,
-    val payload: String
+    val payload: String,
+    val isHex: Boolean = false
 )
 
 data class PublishHistoryItem(
