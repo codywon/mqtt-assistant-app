@@ -1,8 +1,12 @@
 package com.example
 
+import android.app.Application
+import androidx.test.core.app.ApplicationProvider
+import com.example.data.MemoryPacketStore
 import com.example.model.AppScreen
 import com.example.model.MqttLogPacket
 import com.example.viewmodel.MqttAssistantViewModel
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -19,12 +23,19 @@ class MqttNavigationTest {
 
     @Before
     fun setup() {
-        viewModel = MqttAssistantViewModel()
+        MemoryPacketStore.clear()
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        viewModel = MqttAssistantViewModel(app)
+    }
+
+    @After
+    fun tearDown() {
+        MemoryPacketStore.clear()
     }
 
     @Test
-    fun `initial screen is publish screen`() {
-        assertEquals(AppScreen.Publish, viewModel.currentScreen.value)
+    fun `initial screen is live logs screen`() {
+        assertEquals(AppScreen.LiveLogs, viewModel.currentScreen.value)
     }
 
     @Test
@@ -77,6 +88,9 @@ class MqttNavigationTest {
 
     @Test
     fun `subscription toggle works correctly`() {
+        viewModel.addSubscription(customTopic = "devices/+/telemetry", qos = 1)
+        assertTrue(viewModel.subscriptions.value.isNotEmpty())
+
         val firstSub = viewModel.subscriptions.value.first()
         val originalState = firstSub.isEnabled
 

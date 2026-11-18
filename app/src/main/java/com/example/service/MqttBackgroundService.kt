@@ -34,9 +34,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.nio.ByteBuffer
-import java.nio.charset.CharacterCodingException
-import java.nio.charset.CodingErrorAction
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -59,28 +56,6 @@ class MqttBackgroundService : Service() {
     private var wifiLock: WifiManager.WifiLock? = null
     private var heartbeatJob: Job? = null
     private var screenReceiver: BroadcastReceiver? = null
-
-    private fun decodeMqttPayload(bytes: ByteArray): Pair<String, Boolean> {
-        if (bytes.isEmpty()) return "" to false
-        return try {
-            val decoded = Charsets.UTF_8.newDecoder()
-                .onMalformedInput(CodingErrorAction.REPORT)
-                .onUnmappableCharacter(CodingErrorAction.REPORT)
-                .decode(ByteBuffer.wrap(bytes))
-                .toString()
-            val hasBinaryControlChar = decoded.any { ch ->
-                val code = ch.code
-                (code < 0x20 && ch != '\t' && ch != '\n' && ch != '\r') || code == 0x7F
-            }
-            if (hasBinaryControlChar) {
-                bytes.joinToString(" ") { "%02X".format(it) } to true
-            } else {
-                decoded to false
-            }
-        } catch (_: CharacterCodingException) {
-            bytes.joinToString(" ") { "%02X".format(it) } to true
-        }
-    }
 
     private val backgroundMessageListener: (String, Int, ByteArray, Boolean) -> Unit = { topic, qos, payloadBytes, retain ->
         serviceScope.launch(Dispatchers.IO) {
@@ -107,7 +82,7 @@ class MqttBackgroundService : Service() {
 
                 // 后台无 UI 独立运行时，由服务代为自动将报文存入 MemoryPacketStore 并触发自动导出
                 val timeStr = SimpleDateFormat("HH:mm:ss.SSS", Locale.getDefault()).format(Date())
-                val (payloadString, _) = decodeMqttPayload(payloadBytes)
+                val (payloadString, _) = MqttTopicUtil.decodeMqttPayload(payloadBytes)
 
                 val dotColor = matchingSub?.dotColorHex ?: 0xFF10B981
                 val cat = matchingSub?.name?.ifBlank { null } ?: topic.substringBefore('/')

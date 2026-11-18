@@ -384,6 +384,7 @@ class MqttDatabaseHelper(context: Context) : SQLiteOpenHelper(
                     put("qos", p.qos)
                     put("retain", if (p.retain) 1 else 0)
                     put("payload", p.payload)
+                    put("isHex", if (p.isHex) 1 else 0)
                 }
                 db.insertWithOnConflict(TABLE_PRESETS, null, cv, SQLiteDatabase.CONFLICT_REPLACE)
             }
@@ -398,6 +399,7 @@ class MqttDatabaseHelper(context: Context) : SQLiteOpenHelper(
         val db = readableDatabase
         val cursor = db.query(TABLE_PRESETS, null, null, null, null, null, null)
         cursor.use { c ->
+            val isHexIdx = c.getColumnIndex("isHex")
             while (c.moveToNext()) {
                 list.add(
                     PublishPreset(
@@ -406,7 +408,8 @@ class MqttDatabaseHelper(context: Context) : SQLiteOpenHelper(
                         topic = c.getString(c.getColumnIndexOrThrow("topic")),
                         qos = c.getInt(c.getColumnIndexOrThrow("qos")),
                         retain = c.getInt(c.getColumnIndexOrThrow("retain")) == 1,
-                        payload = c.getString(c.getColumnIndexOrThrow("payload"))
+                        payload = c.getString(c.getColumnIndexOrThrow("payload")),
+                        isHex = if (isHexIdx >= 0) c.getInt(isHexIdx) == 1 else false
                     )
                 )
             }

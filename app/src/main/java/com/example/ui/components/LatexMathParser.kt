@@ -56,14 +56,14 @@ object LatexMathParser {
             }
 
             // 检查行内公式 $...$
-            if (char == '$' && !isNonMathDollarToken(rawText, index)) {
+            if (char == '$' && !isNonMathDollarStart(rawText, index)) {
                 // 确保不是单独的货币符号或系统主题（检查同行成对闭合的合法 $）
                 var endIdx = -1
                 var scanIdx = index + 1
                 while (scanIdx < length && rawText[scanIdx] != '\n') {
                     if (rawText[scanIdx] == '$' && rawText[scanIdx - 1] != '\\') {
                         // 遇到 $SYS/ 或 ${...} 或紧跟数字的货币符 ($10) 时，不能作为前面公式的闭合符
-                        if (isNonMathDollarToken(rawText, scanIdx) ||
+                        if (isSystemTopicOrMacroDollar(rawText, scanIdx) ||
                             (scanIdx + 1 < length && rawText[scanIdx + 1] in '0'..'9')
                         ) {
                             break
@@ -90,14 +90,12 @@ object LatexMathParser {
     }
 
     /**
-     * 判断位于 dollarIndex 的 '$' 是否属于 MQTT 系统主题（如 $SYS/brokers/...）、
-     * 模板变量宏（如 ${timestamp}）或标识符内嵌 '$'，从而避免被误判为 LaTeX 行内公式界定符。
+     * 判断位于 dollarIndex 的 '$' 是否属于不能作为行内公式起点的标识
+     * （结尾孤立 '$'、标识符内嵌 '$' 如 foo$bar、或 MQTT 系统主题 / 模板宏）。
      */
-    private fun isNonMathDollarToken(text: String, dollarIndex: Int): Boolean {
-        val len = text.length
-        if (dollarIndex + 1 >= len) return true
+    private fun isNonMathDollarStart(text: String, dollarIndex: Int): Boolean {
+        if (dollarIndex + 1 >= text.length) return true
 
-        // 1. 若紧邻前方是 '/'、'_' 或 ASCII 字母数字（如 topic/$SYS 或 foo$bar），不是公式起点
         if (dollarIndex > 0) {
             val prev = text[dollarIndex - 1]
             if (prev == '/' || prev == '_' || prev in 'a'..'z' || prev in 'A'..'Z' || prev in '0'..'9') {
@@ -105,11 +103,20 @@ object LatexMathParser {
             }
         }
 
+        return isSystemTopicOrMacroDollar(text, dollarIndex)
+    }
+
+    /**
+     * 判断位于 dollarIndex 的 '$' 是否属于 MQTT 系统主题（如 $SYS/brokers/...）
+     * 或模板变量宏（如 ${timestamp}），此类 '$' 既不能开启也不能闭合公式。
+     */
+    private fun isSystemTopicOrMacroDollar(text: String, dollarIndex: Int): Boolean {
+        val len = text.length
+        if (dollarIndex + 1 >= len) return false
+
         val nextChar = text[dollarIndex + 1]
-        // 2. 变量宏 ${...}
         if (nextChar == '{') return true
 
-        // 3. MQTT 系统主题前缀：$SYS/... 或任意 2+ 个大写字母/数字/下划线后紧跟 '/'（如 $SYS/, $SHARE/, $LOCAL/）
         if (text.startsWith("SYS/", dollarIndex + 1)) return true
         if (nextChar in 'A'..'Z') {
             var p = dollarIndex + 1

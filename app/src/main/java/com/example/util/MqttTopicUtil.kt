@@ -1,5 +1,9 @@
 package com.example.util
 
+import java.nio.ByteBuffer
+import java.nio.charset.CharacterCodingException
+import java.nio.charset.CodingErrorAction
+
 /**
  * Utility class adhering strictly to MQTT 3.1.1 and MQTT 5.0 specifications for
  * topic formatting, wildcard syntax validation, and hierarchical matching.
@@ -168,5 +172,33 @@ object MqttTopicUtil {
         }
 
         return false
+    }
+
+    /**
+     * Strictly decodes an MQTT binary payload as UTF-8.
+     * Falls back to uppercase space-separated hexadecimal if invalid UTF-8 sequences
+     * or binary control characters are present.
+     * Returns Pair(decodedText, isBinaryHex).
+     */
+    fun decodeMqttPayload(bytes: ByteArray): Pair<String, Boolean> {
+        if (bytes.isEmpty()) return "" to false
+        return try {
+            val decoded = Charsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+                .decode(ByteBuffer.wrap(bytes))
+                .toString()
+            val hasBinaryControlChar = decoded.any { ch ->
+                val code = ch.code
+                (code < 0x20 && ch != '\t' && ch != '\n' && ch != '\r') || code == 0x7F
+            }
+            if (hasBinaryControlChar) {
+                bytes.joinToString(" ") { "%02X".format(it) } to true
+            } else {
+                decoded to false
+            }
+        } catch (_: CharacterCodingException) {
+            bytes.joinToString(" ") { "%02X".format(it) } to true
+        }
     }
 }

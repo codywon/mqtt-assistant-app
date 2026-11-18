@@ -115,7 +115,8 @@ class MqttStorageRepository(context: Context) {
                                 topic = obj.optString("topic", ""),
                                 qos = obj.optInt("qos", 0),
                                 retain = obj.optBoolean("retain", false),
-                                payload = obj.optString("payload", "{}")
+                                payload = obj.optString("payload", "{}"),
+                                isHex = obj.optBoolean("isHex", false)
                             )
                         )
                     }

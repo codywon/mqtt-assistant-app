@@ -466,6 +466,25 @@ private fun PublishPresetCard(
                             )
                         }
                     }
+
+                    if (preset.isHex) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(4.dp))
+                                .background(SurfaceContainerLow)
+                                .padding(horizontal = 5.dp, vertical = 1.5.dp)
+                        ) {
+                            Text(
+                                text = "HEX",
+                                style = TextStyle(
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = OnSurfaceDark
+                                )
+                            )
+                        }
+                    }
                 }
 
                 // Right area: Action buttons (Copy, Duplicate, Edit, Delete, Send)
@@ -562,8 +581,7 @@ private fun PublishConfigModalDialog(
     var qos by remember { mutableIntStateOf(initialPreset.qos) }
     var retain by remember { mutableStateOf(initialPreset.retain) }
     var payload by remember { mutableStateOf(initialPreset.payload) }
-    // TODO(integrator): bind isHexMode to initialPreset.isHex
-    var isHexMode by remember { mutableStateOf(false) }
+    var isHexMode by remember(initialPreset.id, initialPreset.isHex) { mutableStateOf(initialPreset.isHex) }
 
     val validation = remember(topic) {
         if (topic.isBlank()) null else MqttTopicUtil.validatePublishTopic(topic.trim())
@@ -993,14 +1011,14 @@ private fun PublishConfigModalDialog(
                     } else {
                         name.ifBlank { trimmedTopic.substringAfterLast('/') }
                     }
-                    // TODO(integrator): pass isHex = isHexMode
                     return initialPreset.copy(
                         id = if (forDuplicate) UUID.randomUUID().toString() else initialPreset.id,
                         name = resolvedName,
                         topic = trimmedTopic,
                         qos = qos,
                         retain = retain,
-                        payload = resolvedPayload
+                        payload = resolvedPayload,
+                        isHex = isHexMode
                     )
                 }
 

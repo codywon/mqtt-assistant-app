@@ -61,9 +61,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
-import java.nio.ByteBuffer
-import java.nio.charset.CharacterCodingException
-import java.nio.charset.CodingErrorAction
 import java.text.SimpleDateFormat
 import java.util.concurrent.atomic.AtomicLong
 import java.util.Date
@@ -628,36 +625,10 @@ class MqttAssistantViewModel(application: Application) : AndroidViewModel(applic
         }
     }
 
-    /**
-     * 严格解码 MQTT 原始字节载荷：
-     * 非法 UTF-8 序列或包含二进制控制字符时自动回退为大写空格分隔十六进制，避免 \uFFFD 损坏二进制帧。
-     */
-    private fun decodeMqttPayload(bytes: ByteArray): String {
-        if (bytes.isEmpty()) return ""
-        return try {
-            val decoded = Charsets.UTF_8.newDecoder()
-                .onMalformedInput(CodingErrorAction.REPORT)
-                .onUnmappableCharacter(CodingErrorAction.REPORT)
-                .decode(ByteBuffer.wrap(bytes))
-                .toString()
-            val hasBinaryControl = decoded.any { ch ->
-                val code = ch.code
-                (code < 0x20 && ch != '\t' && ch != '\n' && ch != '\r') || code == 0x7F
-            }
-            if (hasBinaryControl) {
-                bytes.joinToString(" ") { "%02X".format(it) }
-            } else {
-                decoded
-            }
-        } catch (_: CharacterCodingException) {
-            bytes.joinToString(" ") { "%02X".format(it) }
-        }
-    }
-
     private fun setupMqttCallbacks() {
         MqttClientManager.onMessageReceived = onMessage@ { topic, qos, payloadBytes, retain ->
             val timeStr = SimpleDateFormat("HH:mm:ss.SSS", Locale.getDefault()).format(Date())
-            val payloadString = decodeMqttPayload(payloadBytes)
+            val payloadString = MqttTopicUtil.decodeMqttPayload(payloadBytes).first
             val seqNumber = packetSeqCounter.incrementAndGet()
             val seq = "#%04d".format(seqNumber)
 
@@ -2097,7 +2068,9 @@ class MqttAssistantViewModel(application: Application) : AndroidViewModel(applic
         val next = !serverConfig.value.wakeLockEnabled
         serverConfig.update { it.copy(wakeLockEnabled = next) }
         storage.saveWakeLock(next)
-        // TODO(integrator): call MqttBackgroundService.syncWakeLockPolicy(getApplication()) after merge
+        if (MqttBackgroundService.isRunning) {
+            MqttBackgroundService.syncWakeLockPolicy(getApplication())
+        }
         showToast(if (next) "已启用 CPU 唤醒锁 (WakeLock)" else "已停用 CPU 唤醒锁")
     }
 

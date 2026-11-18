@@ -167,7 +167,7 @@ object ProtocolDocumentParser {
     /**
      * 现代 Excel (.xlsx OpenXML) 表格提取为 Markdown 表格
      */
-    private fun parseXlsx(inputStream: InputStream): String {
+    internal fun parseXlsx(inputStream: InputStream): String {
         val bytes = inputStream.readBytes()
         // 1. 读取 sharedStrings.xml
         val sharedStrings = mutableListOf<String>()
