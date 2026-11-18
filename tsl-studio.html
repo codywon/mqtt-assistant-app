@@ -626,14 +626,39 @@
     return cur;
   }
 
+  function countDecimalPlaces(num) {
+    if (!isFinite(num)) return 0;
+    const str = String(num).toLowerCase();
+    const parts = str.split("e");
+    const mantissa = parts[0];
+    const exp = parts.length > 1 ? parseInt(parts[1], 10) : 0;
+    const fracLen = mantissa.includes(".") ? mantissa.split(".")[1].length : 0;
+    return Math.max(0, fracLen - exp);
+  }
+
   function formatScaledNumeric(rawVal, scale, fieldType) {
     const s = (scale !== undefined && scale !== null && !isNaN(scale)) ? Number(scale) : 1;
     const scaledNum = rawVal * s;
-    const scaleStr = String(s);
-    const scaleDecimals = scaleStr.includes(".") ? scaleStr.split(".")[1].length : 0;
-    const isFloat = String(fieldType || "").startsWith("float");
-    const decimals = isFloat ? Math.max(2, scaleDecimals) : Math.min(6, scaleDecimals);
-    const display = decimals > 0 ? scaledNum.toFixed(decimals) : String(Math.round(scaledNum));
+    const scaleDecimals = countDecimalPlaces(s);
+    const typeStr = String(fieldType || "");
+    const isFloat = typeStr.startsWith("float");
+    let display;
+    if (isFloat) {
+      const decimals = Math.min(6, Math.max(2, scaleDecimals));
+      display = scaledNum.toFixed(decimals);
+    } else if (typeStr === "json_number") {
+      if (Number.isInteger(scaledNum) && scaleDecimals === 0) {
+        display = String(scaledNum);
+      } else if (scaleDecimals > 0 && Number.isInteger(rawVal)) {
+        display = scaledNum.toFixed(Math.min(10, scaleDecimals));
+      } else {
+        const d = Math.min(6, countDecimalPlaces(rawVal) + scaleDecimals);
+        display = String(Number(scaledNum.toFixed(d > 0 ? d : 6)));
+      }
+    } else {
+      const decimals = Math.min(10, scaleDecimals);
+      display = decimals > 0 ? scaledNum.toFixed(decimals) : String(Math.round(scaledNum));
+    }
     return { numeric: scaledNum, display };
   }
 
@@ -891,13 +916,15 @@ typedef struct {
       else if (f.type === "float32_be" || f.type === "float32_le") cType = "float";
       else if (f.type === "ascii") cType = "char";
 
+      const sanitizeCommentToken = (txt) => String(txt).replace(/\/\*/g, "/ *").replace(/\*\//g, "* /");
       const commentParts = [];
-      if (f.name) commentParts.push(String(f.name).replace(/\*\//g, "* /"));
-      if (f.unit) commentParts.push(`单位: ${String(f.unit).replace(/\*\//g, "* /")}`);
+      if (f.name) commentParts.push(sanitizeCommentToken(f.name));
+      if (f.unit) commentParts.push(`单位: ${sanitizeCommentToken(f.unit)}`);
       if (f.scale && f.scale !== 1) commentParts.push(`缩放: x${f.scale}`);
       if (f.warnMax != null) commentParts.push(`上限告警: ${f.warnMax}`);
       if (f.alarmBitmask != null) commentParts.push(`掩码告警: 0x${f.alarmBitmask.toString(16).toUpperCase()}`);
       const comment = commentParts.length > 0 ? ` /* ${commentParts.join(", ")} */` : "";
+      const plainComment = commentParts.length > 0 ? ` -- ${commentParts.join(", ")}` : "";
 
       if (offset > currentOffset) {
         const gap = offset - currentOffset;
@@ -905,8 +932,7 @@ typedef struct {
         currentOffset = offset;
       } else if (offset < currentOffset) {
         const decl = f.type === "ascii" ? `${cType} ${safeId}[${byteSize}]` : `${cType} ${safeId}`;
-        cContent += `    /* [WARNING] Overlapping field at offset ${offset} (expected >= ${currentOffset}): ${decl};${comment} */\n`;
-        currentOffset = Math.max(currentOffset, offset + byteSize);
+        cContent += `    /* [WARNING] Overlapping field at offset ${offset} (expected >= ${currentOffset}): ${decl};${plainComment} */\n`;
         return;
       }
 
