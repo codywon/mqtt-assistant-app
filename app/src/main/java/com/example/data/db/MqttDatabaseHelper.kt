@@ -31,7 +31,18 @@ class MqttDatabaseHelper(context: Context) : SQLiteOpenHelper(
 
     companion object {
         const val DATABASE_NAME = "mqtt_assistant.db"
-        const val DATABASE_VERSION = 4
+        const val DATABASE_VERSION = 5
+
+        @Volatile
+        private var instance: MqttDatabaseHelper? = null
+
+        fun getInstance(context: Context): MqttDatabaseHelper {
+            return instance ?: synchronized(this) {
+                instance ?: MqttDatabaseHelper(context.applicationContext ?: context).also {
+                    instance = it
+                }
+            }
+        }
 
         // Tables
         private const val TABLE_BROKERS = "tbl_broker_profiles"
@@ -98,7 +109,8 @@ class MqttDatabaseHelper(context: Context) : SQLiteOpenHelper(
                 topic TEXT,
                 qos INTEGER,
                 retain INTEGER,
-                payload TEXT
+                payload TEXT,
+                isHex INTEGER DEFAULT 0
             )
             """.trimIndent()
         )
@@ -187,6 +199,7 @@ class MqttDatabaseHelper(context: Context) : SQLiteOpenHelper(
                 name TEXT,
                 format TEXT,
                 matchTopic TEXT,
+                packetFilter TEXT DEFAULT '',
                 fieldsJson TEXT,
                 builtin INTEGER,
                 enabled INTEGER,
@@ -229,9 +242,14 @@ class MqttDatabaseHelper(context: Context) : SQLiteOpenHelper(
                 """.trimIndent()
             )
         }
-        try {
-            db.execSQL("ALTER TABLE $TABLE_TSL_PROTOCOLS ADD COLUMN packetFilter TEXT DEFAULT ''")
-        } catch (_: Exception) {}
+        if (oldVersion < 5) {
+            try {
+                db.execSQL("ALTER TABLE $TABLE_TSL_PROTOCOLS ADD COLUMN packetFilter TEXT DEFAULT ''")
+            } catch (_: Exception) {}
+            try {
+                db.execSQL("ALTER TABLE $TABLE_PRESETS ADD COLUMN isHex INTEGER DEFAULT 0")
+            } catch (_: Exception) {}
+        }
         try {
             db.execSQL("CREATE INDEX IF NOT EXISTS idx_packet_topic ON $TABLE_PACKETS(topic)")
             db.execSQL("CREATE INDEX IF NOT EXISTS idx_packet_category ON $TABLE_PACKETS(category)")
@@ -864,19 +882,19 @@ class MqttDatabaseHelper(context: Context) : SQLiteOpenHelper(
     }
 
     fun loadAiMessages(sessionId: String = "default", limit: Int = 100): List<AiChatMessage> {
+        if (limit <= 0) return emptyList()
         val db = readableDatabase
         val list = mutableListOf<AiChatMessage>()
-        val selection = if (sessionId == "default") "sessionId = ? OR sessionId IS NULL" else "sessionId = ?"
-        val cursor = db.query(
-            TABLE_AI_MESSAGES,
-            null,
-            selection,
-            arrayOf(sessionId),
-            null,
-            null,
-            "timestamp ASC",
-            limit.toString()
-        )
+        val whereClause = if (sessionId == "default") "(sessionId = ? OR sessionId IS NULL)" else "sessionId = ?"
+        val sql = """
+            SELECT * FROM (
+                SELECT rowid AS _rid, * FROM $TABLE_AI_MESSAGES
+                WHERE $whereClause
+                ORDER BY timestamp DESC, rowid DESC
+                LIMIT $limit
+            ) ORDER BY timestamp ASC, _rid ASC
+        """.trimIndent()
+        val cursor = db.rawQuery(sql, arrayOf(sessionId))
         cursor.use { c ->
             while (c.moveToNext()) {
                 val sIdCol = c.getColumnIndex("sessionId")
@@ -938,11 +956,19 @@ class MqttDatabaseHelper(context: Context) : SQLiteOpenHelper(
             put("created_at", protocol.createdAt)
         }
         try {
-            db.insertWithOnConflict(TABLE_TSL_PROTOCOLS, null, cv, SQLiteDatabase.CONFLICT_REPLACE)
-        } catch (_: Exception) {
-            // 降级兜底：若旧表未成功增加 packetFilter 列
-            cv.remove("packetFilter")
-            db.insertWithOnConflict(TABLE_TSL_PROTOCOLS, null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            val rowId = db.insertWithOnConflict(TABLE_TSL_PROTOCOLS, null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            if (rowId == -1L) {
+                throw android.database.sqlite.SQLiteException("Failed to insert TSL protocol ${protocol.id}")
+            }
+        } catch (e: Exception) {
+            // 降级兜底：若旧表未成功增加 packetFilter 列，补齐后重试
+            try {
+                db.execSQL("ALTER TABLE $TABLE_TSL_PROTOCOLS ADD COLUMN packetFilter TEXT DEFAULT ''")
+            } catch (_: Exception) {}
+            val retryRowId = db.insertWithOnConflict(TABLE_TSL_PROTOCOLS, null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            if (retryRowId == -1L) {
+                android.util.Log.e("MqttDBHelper", "保存 TSL 协议失败 (id=${protocol.id}): ${e.message}", e)
+            }
         }
     }
 

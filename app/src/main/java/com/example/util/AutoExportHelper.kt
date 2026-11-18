@@ -36,7 +36,7 @@ object AutoExportHelper {
         CoroutineScope(Dispatchers.IO).launch {
             try {
                 val packetsToExport = currentPackets.take(bufferThreshold)
-                var exportedCount = 0
+                val exportedIds = HashSet<String>(packetsToExport.size)
                 val fileName = ExcelExportHelper.exportStreamToPublicDownloads(context) { rowWriter ->
                     for (packet in packetsToExport) {
                         val devId = ExcelExportHelper.extractDeviceId(
@@ -45,13 +45,13 @@ object AutoExportHelper {
                             clientId
                         )
                         rowWriter.writeRow(packet.topic, devId, packet.payload, packet.timestamp)
-                        exportedCount++
+                        exportedIds.add(packet.id)
                     }
                 }
 
-                if (exportedCount > 0) {
-                    MemoryPacketStore.dropFirst(exportedCount)
-                    onExportSuccess?.invoke(exportedCount, fileName)
+                if (exportedIds.isNotEmpty()) {
+                    MemoryPacketStore.removePacketsByIds(exportedIds)
+                    onExportSuccess?.invoke(exportedIds.size, fileName)
                 }
             } catch (e: Exception) {
                 Log.e("AutoExportHelper", "内存满额自动导出 Excel 异常: ${e.message}", e)

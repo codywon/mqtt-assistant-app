@@ -216,67 +216,21 @@ object ArchivedExcelReader {
                     var entry: ZipEntry? = zipIn.nextEntry
                     while (entry != null) {
                         if (entry.name == "xl/worksheets/sheet1.xml") {
-                            val factory = XmlPullParserFactory.newInstance()
-                            val parser = factory.newPullParser()
-                            parser.setInput(zipIn, "UTF-8")
+                            streamSheetRows(zipIn, sharedStrings) { currentRowCells ->
+                                total++
+                                val topic = currentRowCells.getOrNull(1) ?: ""
+                                val devId = currentRowCells.getOrNull(2) ?: ""
+                                val time = currentRowCells.getOrNull(4) ?: ""
 
-                            var eventType = parser.eventType
-                            var isHeader = true
-                            var currentCellType: String? = null
-                            var currentCellValue: StringBuilder? = null
-                            val currentRowCells = mutableListOf<String>()
-
-                            while (eventType != XmlPullParser.END_DOCUMENT) {
-                                when (eventType) {
-                                    XmlPullParser.START_TAG -> {
-                                        when (parser.name) {
-                                            "row" -> currentRowCells.clear()
-                                            "c" -> {
-                                                currentCellType = parser.getAttributeValue(null, "t")
-                                                currentCellValue = StringBuilder()
-                                            }
-                                        }
-                                    }
-                                    XmlPullParser.TEXT -> {
-                                        currentCellValue?.append(parser.text)
-                                    }
-                                    XmlPullParser.END_TAG -> {
-                                        when (parser.name) {
-                                            "c" -> {
-                                                val raw = currentCellValue?.toString()?.trim() ?: ""
-                                                val cellText = if (currentCellType == "s") {
-                                                    val idx = raw.toIntOrNull()
-                                                    if (idx != null && idx in sharedStrings.indices) sharedStrings[idx] else raw
-                                                } else {
-                                                    raw
-                                                }
-                                                currentRowCells.add(cellText)
-                                                currentCellValue = null
-                                                currentCellType = null
-                                            }
-                                            "row" -> {
-                                                if (isHeader) {
-                                                    isHeader = false
-                                                } else if (currentRowCells.isNotEmpty()) {
-                                                    total++
-                                                    val topic = currentRowCells.getOrNull(1) ?: ""
-                                                    val devId = currentRowCells.getOrNull(2) ?: ""
-                                                    val time = currentRowCells.getOrNull(4) ?: ""
-
-                                                    if (firstTime.isEmpty() && time.isNotEmpty()) firstTime = time
-                                                    if (time.isNotEmpty()) lastTime = time
-                                                    if (topic.isNotEmpty()) {
-                                                        topicCountMap[topic] = (topicCountMap[topic] ?: 0) + 1
-                                                    }
-                                                    if (devId.isNotEmpty() && deviceSet.size < 30) {
-                                                        deviceSet.add(devId)
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
+                                if (firstTime.isEmpty() && time.isNotEmpty()) firstTime = time
+                                if (time.isNotEmpty()) lastTime = time
+                                if (topic.isNotEmpty()) {
+                                    topicCountMap[topic] = (topicCountMap[topic] ?: 0) + 1
                                 }
-                                eventType = parser.next()
+                                if (devId.isNotEmpty() && deviceSet.size < 30) {
+                                    deviceSet.add(devId)
+                                }
+                                true
                             }
                             break
                         }
@@ -553,25 +507,44 @@ object ArchivedExcelReader {
                     while (entry != null) {
                         if (entry.name == "xl/sharedStrings.xml") {
                             val factory = XmlPullParserFactory.newInstance()
+                            factory.isNamespaceAware = true
                             val parser = factory.newPullParser()
                             parser.setInput(zipIn, "UTF-8")
 
                             var eventType = parser.eventType
-                            var currentText: StringBuilder? = null
+                            var inSi = false
+                            var inT = false
+                            var inRPh = false
+                            var currentText = StringBuilder()
                             while (eventType != XmlPullParser.END_DOCUMENT) {
                                 when (eventType) {
                                     XmlPullParser.START_TAG -> {
-                                        if (parser.name == "t") {
-                                            currentText = StringBuilder()
+                                        when (parser.name) {
+                                            "si" -> {
+                                                inSi = true
+                                                currentText = StringBuilder()
+                                            }
+                                            "rPh" -> if (inSi) inRPh = true
+                                            "t" -> if (inSi && !inRPh) inT = true
                                         }
                                     }
-                                    XmlPullParser.TEXT -> {
-                                        currentText?.append(parser.text)
+                                    XmlPullParser.TEXT, XmlPullParser.CDSECT -> {
+                                        if (inSi && inT && !inRPh) {
+                                            currentText.append(parser.text)
+                                        }
                                     }
                                     XmlPullParser.END_TAG -> {
-                                        if (parser.name == "t" && currentText != null) {
-                                            strings.add(currentText.toString())
-                                            currentText = null
+                                        when (parser.name) {
+                                            "t" -> inT = false
+                                            "rPh" -> inRPh = false
+                                            "si" -> {
+                                                if (inSi) {
+                                                    strings.add(currentText.toString())
+                                                    inSi = false
+                                                }
+                                                inT = false
+                                                inRPh = false
+                                            }
                                         }
                                     }
                                 }
@@ -590,43 +563,82 @@ object ArchivedExcelReader {
         return strings
     }
 
-    private fun parseSheetXml(
+    /**
+     * 将 OpenXML 单元格引用（如 "A1"、"C2"、"AA5"）转换为从 0 开始的列索引；无有效列字母时返回 -1
+     */
+    private fun cellRefToColumnIndex(ref: String?): Int {
+        if (ref.isNullOrBlank()) return -1
+        var col = 0
+        var hasLetter = false
+        for (ch in ref) {
+            val upper = ch.uppercaseChar()
+            if (upper in 'A'..'Z') {
+                col = col * 26 + (upper - 'A' + 1)
+                hasLetter = true
+            } else if (ch in '0'..'9') {
+                break
+            }
+        }
+        return if (hasLetter) col - 1 else -1
+    }
+
+    /**
+     * 流式逐行解析 sheet1.xml，对齐稀疏空列并支持 inlineStr，忽略公式 <f> 与注音 <rPh> 文本
+     */
+    private fun streamSheetRows(
         stream: InputStream,
         sharedStrings: List<String>,
-        keyword: String,
-        maxRows: Int,
-        offset: Int,
-        output: MutableList<ExcelPacketRow>
+        onDataRow: (List<String>) -> Boolean
     ) {
         val factory = XmlPullParserFactory.newInstance()
+        factory.isNamespaceAware = true
         val parser = factory.newPullParser()
         parser.setInput(stream, "UTF-8")
 
         var eventType = parser.eventType
         var isHeader = true
+        var inCell = false
         var currentCellType: String? = null
+        var currentColIndex = -1
+        var inV = false
+        var inIs = false
+        var inRPh = false
+        var inT = false
         var currentCellValue: StringBuilder? = null
         val currentRowCells = mutableListOf<String>()
-        var matchCount = 0
 
-        while (eventType != XmlPullParser.END_DOCUMENT && output.size < maxRows) {
+        while (eventType != XmlPullParser.END_DOCUMENT) {
             when (eventType) {
                 XmlPullParser.START_TAG -> {
                     when (parser.name) {
-                        "row" -> {
-                            currentRowCells.clear()
-                        }
+                        "row" -> currentRowCells.clear()
                         "c" -> {
+                            inCell = true
                             currentCellType = parser.getAttributeValue(null, "t")
+                            currentColIndex = cellRefToColumnIndex(parser.getAttributeValue(null, "r"))
                             currentCellValue = StringBuilder()
+                            inV = false
+                            inIs = false
+                            inRPh = false
+                            inT = false
                         }
+                        "v" -> if (inCell) inV = true
+                        "is" -> if (inCell) inIs = true
+                        "rPh" -> if (inCell) inRPh = true
+                        "t" -> if (inCell && inIs && !inRPh) inT = true
                     }
                 }
-                XmlPullParser.TEXT -> {
-                    currentCellValue?.append(parser.text)
+                XmlPullParser.TEXT, XmlPullParser.CDSECT -> {
+                    if (inCell && (inV || (inIs && inT && !inRPh))) {
+                        currentCellValue?.append(parser.text)
+                    }
                 }
                 XmlPullParser.END_TAG -> {
                     when (parser.name) {
+                        "v" -> inV = false
+                        "t" -> inT = false
+                        "rPh" -> inRPh = false
+                        "is" -> inIs = false
                         "c" -> {
                             val raw = currentCellValue?.toString()?.trim() ?: ""
                             val cellText = if (currentCellType == "s") {
@@ -635,30 +647,33 @@ object ArchivedExcelReader {
                             } else {
                                 raw
                             }
-                            currentRowCells.add(cellText)
+                            if (currentColIndex >= 0) {
+                                while (currentRowCells.size < currentColIndex) {
+                                    currentRowCells.add("")
+                                }
+                                if (currentColIndex < currentRowCells.size) {
+                                    currentRowCells[currentColIndex] = cellText
+                                } else {
+                                    currentRowCells.add(cellText)
+                                }
+                            } else {
+                                currentRowCells.add(cellText)
+                            }
+                            inCell = false
                             currentCellValue = null
                             currentCellType = null
+                            currentColIndex = -1
+                            inV = false
+                            inIs = false
+                            inRPh = false
+                            inT = false
                         }
                         "row" -> {
                             if (isHeader) {
                                 isHeader = false // 跳过表头行
                             } else if (currentRowCells.isNotEmpty()) {
-                                val seq = currentRowCells.getOrNull(0) ?: ""
-                                val topic = currentRowCells.getOrNull(1) ?: ""
-                                val devId = currentRowCells.getOrNull(2) ?: ""
-                                val payload = currentRowCells.getOrNull(3) ?: ""
-                                val time = currentRowCells.getOrNull(4) ?: ""
-
-                                if (keyword.isBlank() ||
-                                    topic.contains(keyword, ignoreCase = true) ||
-                                    payload.contains(keyword, ignoreCase = true) ||
-                                    devId.contains(keyword, ignoreCase = true)
-                                ) {
-                                    if (matchCount >= offset) {
-                                        val row = ExcelPacketRow(seq, topic, devId, payload, time)
-                                        output.add(row)
-                                    }
-                                    matchCount++
+                                if (!onDataRow(currentRowCells)) {
+                                    return
                                 }
                             }
                         }
@@ -666,6 +681,37 @@ object ArchivedExcelReader {
                 }
             }
             eventType = parser.next()
+        }
+    }
+
+    private fun parseSheetXml(
+        stream: InputStream,
+        sharedStrings: List<String>,
+        keyword: String,
+        maxRows: Int,
+        offset: Int,
+        output: MutableList<ExcelPacketRow>
+    ) {
+        if (maxRows <= 0) return
+        var matchCount = 0
+        streamSheetRows(stream, sharedStrings) { currentRowCells ->
+            val seq = currentRowCells.getOrNull(0) ?: ""
+            val topic = currentRowCells.getOrNull(1) ?: ""
+            val devId = currentRowCells.getOrNull(2) ?: ""
+            val payload = currentRowCells.getOrNull(3) ?: ""
+            val time = currentRowCells.getOrNull(4) ?: ""
+
+            if (keyword.isBlank() ||
+                topic.contains(keyword, ignoreCase = true) ||
+                payload.contains(keyword, ignoreCase = true) ||
+                devId.contains(keyword, ignoreCase = true)
+            ) {
+                if (matchCount >= offset) {
+                    output.add(ExcelPacketRow(seq, topic, devId, payload, time))
+                }
+                matchCount++
+            }
+            output.size < maxRows
         }
     }
 }

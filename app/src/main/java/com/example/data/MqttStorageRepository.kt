@@ -22,7 +22,7 @@ import org.json.JSONObject
  */
 class MqttStorageRepository(context: Context) {
 
-    private val dbHelper = MqttDatabaseHelper(context)
+    private val dbHelper = MqttDatabaseHelper.getInstance(context)
     private val prefs: SharedPreferences =
         context.getSharedPreferences("mqtt_assistant_storage", Context.MODE_PRIVATE)
 

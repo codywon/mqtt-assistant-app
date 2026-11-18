@@ -43,8 +43,19 @@ data class ExportPacketItem(
  */
 object ExcelExportHelper {
 
-    private val DATE_FORMAT = SimpleDateFormat("yyyy-M-d HH:mm:ss", Locale.getDefault())
-    private val FILE_DATE_FORMAT = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault())
+    private val DATE_FORMAT = object : ThreadLocal<SimpleDateFormat>() {
+        override fun initialValue(): SimpleDateFormat =
+            SimpleDateFormat("yyyy-M-d HH:mm:ss", Locale.getDefault())
+    }
+    private val FILE_DATE_FORMAT = object : ThreadLocal<SimpleDateFormat>() {
+        override fun initialValue(): SimpleDateFormat =
+            SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.getDefault())
+    }
+
+    private fun generateExportFileName(): String {
+        val formatter = FILE_DATE_FORMAT.get() ?: SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.getDefault())
+        return "mqtt_packets_${formatter.format(Date())}.xlsx"
+    }
 
     // 纯功能/动作/状态关键词（不属于设备自身唯一标识）
     private val ACTION_KEYWORDS = setOf(
@@ -155,7 +166,8 @@ object ExcelExportHelper {
      */
     fun formatTimestamp(epochMillis: Long): String {
         val millis = if (epochMillis <= 0) System.currentTimeMillis() else epochMillis
-        return DATE_FORMAT.format(Date(millis))
+        val formatter = DATE_FORMAT.get() ?: SimpleDateFormat("yyyy-M-d HH:mm:ss", Locale.getDefault())
+        return formatter.format(Date(millis))
     }
 
     fun interface RowStreamWriter {
@@ -243,7 +255,7 @@ object ExcelExportHelper {
         val exportDir = File(context.cacheDir, "exports").apply {
             if (!exists()) mkdirs()
         }
-        val fileName = "mqtt_packets_${FILE_DATE_FORMAT.format(Date())}.xlsx"
+        val fileName = generateExportFileName()
         val outputFile = File(exportDir, fileName)
         FileOutputStream(outputFile).use { os ->
             writeZipToOutputStream(os, streamProducer)
@@ -284,7 +296,7 @@ object ExcelExportHelper {
     }
 
     /**
-     * 自动归档至系统公共 Download 目录 (格式: mqtt_packets_yyyyMMdd_HHmmss.xlsx)
+     * 自动归档至系统公共 Download 目录 (格式: mqtt_packets_yyyyMMdd_HHmmss_SSS.xlsx)
      * 支持 Android 10+ (API 29+) MediaStore.Downloads 与旧版本直接文件写入
      * 返回生成的文件名或友好展示路径
      */
@@ -292,7 +304,7 @@ object ExcelExportHelper {
         context: Context,
         streamProducer: (writer: RowStreamWriter) -> Unit
     ): String {
-        val fileName = "mqtt_packets_${FILE_DATE_FORMAT.format(Date())}.xlsx"
+        val fileName = generateExportFileName()
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val contentValues = ContentValues().apply {
@@ -329,7 +341,7 @@ object ExcelExportHelper {
         val exportDir = File(context.cacheDir, "exports").apply {
             if (!exists()) mkdirs()
         }
-        val fileName = "mqtt_packets_${FILE_DATE_FORMAT.format(Date())}.xlsx"
+        val fileName = generateExportFileName()
         val outputFile = File(exportDir, fileName)
 
         ZipOutputStream(BufferedOutputStream(FileOutputStream(outputFile))).use { zos ->

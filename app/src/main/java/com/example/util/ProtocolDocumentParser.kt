@@ -148,6 +148,22 @@ object ProtocolDocumentParser {
     // 2. Excel 表格解析 (.xlsx & .xls)
     // =========================================================================
 
+    private fun cellRefToColumnIndex(ref: String?): Int {
+        if (ref.isNullOrBlank()) return -1
+        var col = 0
+        var hasLetter = false
+        for (ch in ref) {
+            val upper = ch.uppercaseChar()
+            if (upper in 'A'..'Z') {
+                col = col * 26 + (upper - 'A' + 1)
+                hasLetter = true
+            } else if (ch in '0'..'9') {
+                break
+            }
+        }
+        return if (hasLetter) col - 1 else -1
+    }
+
     /**
      * 现代 Excel (.xlsx OpenXML) 表格提取为 Markdown 表格
      */
@@ -164,13 +180,41 @@ object ProtocolDocumentParser {
                     val parser = factory.newPullParser()
                     parser.setInput(zis, "UTF-8")
                     var eventType = parser.eventType
+                    var inSi = false
+                    var inRPh = false
+                    var inT = false
                     var currentText = StringBuilder()
                     while (eventType != XmlPullParser.END_DOCUMENT) {
-                        if (eventType == XmlPullParser.START_TAG && parser.name == "t") {
-                            currentText.append(parser.nextText())
-                        } else if (eventType == XmlPullParser.END_TAG && parser.name == "si") {
-                            sharedStrings.add(currentText.toString())
-                            currentText = StringBuilder()
+                        when (eventType) {
+                            XmlPullParser.START_TAG -> {
+                                when (parser.name) {
+                                    "si" -> {
+                                        inSi = true
+                                        currentText = StringBuilder()
+                                    }
+                                    "rPh" -> if (inSi) inRPh = true
+                                    "t" -> if (inSi && !inRPh) inT = true
+                                }
+                            }
+                            XmlPullParser.TEXT, XmlPullParser.CDSECT -> {
+                                if (inSi && inT && !inRPh) {
+                                    currentText.append(parser.text)
+                                }
+                            }
+                            XmlPullParser.END_TAG -> {
+                                when (parser.name) {
+                                    "t" -> inT = false
+                                    "rPh" -> inRPh = false
+                                    "si" -> {
+                                        if (inSi) {
+                                            sharedStrings.add(currentText.toString())
+                                            inSi = false
+                                        }
+                                        inT = false
+                                        inRPh = false
+                                    }
+                                }
+                            }
                         }
                         eventType = parser.next()
                     }
@@ -191,31 +235,88 @@ object ProtocolDocumentParser {
                     val parser = factory.newPullParser()
                     parser.setInput(zis, "UTF-8")
                     var eventType = parser.eventType
-                    var isStringCell = false
+                    var inCell = false
+                    var currentCellType: String? = null
+                    var currentColIndex = -1
+                    var inV = false
+                    var inIs = false
+                    var inRPh = false
+                    var inT = false
+                    var currentCellValue: StringBuilder? = null
+                    val rowCells = mutableListOf<String>()
                     var rowCount = 0
 
                     while (eventType != XmlPullParser.END_DOCUMENT) {
                         when (eventType) {
                             XmlPullParser.START_TAG -> {
-                                val name = parser.name
-                                if (name == "c") {
-                                    val type = parser.getAttributeValue(null, "t")
-                                    isStringCell = (type == "s")
-                                } else if (name == "v") {
-                                    val rawVal = parser.nextText()
-                                    val cellText = if (isStringCell) {
-                                        val idx = rawVal.toIntOrNull() ?: -1
-                                        if (idx in 0 until sharedStrings.size) sharedStrings[idx] else rawVal
-                                    } else {
-                                        rawVal
+                                when (parser.name) {
+                                    "row" -> rowCells.clear()
+                                    "c" -> {
+                                        inCell = true
+                                        currentCellType = parser.getAttributeValue(null, "t")
+                                        currentColIndex = cellRefToColumnIndex(parser.getAttributeValue(null, "r"))
+                                        currentCellValue = StringBuilder()
+                                        inV = false
+                                        inIs = false
+                                        inRPh = false
+                                        inT = false
                                     }
-                                    sb.append("| ").append(cellText.replace("\n", " ")).append(" ")
+                                    "v" -> if (inCell) inV = true
+                                    "is" -> if (inCell) inIs = true
+                                    "rPh" -> if (inCell) inRPh = true
+                                    "t" -> if (inCell && inIs && !inRPh) inT = true
+                                }
+                            }
+                            XmlPullParser.TEXT, XmlPullParser.CDSECT -> {
+                                if (inCell && (inV || (inIs && inT && !inRPh))) {
+                                    currentCellValue?.append(parser.text)
                                 }
                             }
                             XmlPullParser.END_TAG -> {
-                                if (parser.name == "row") {
-                                    sb.append("|\n")
-                                    rowCount++
+                                when (parser.name) {
+                                    "v" -> inV = false
+                                    "t" -> inT = false
+                                    "rPh" -> inRPh = false
+                                    "is" -> inIs = false
+                                    "c" -> {
+                                        val raw = currentCellValue?.toString() ?: ""
+                                        val cellText = if (currentCellType == "s") {
+                                            val idx = raw.trim().toIntOrNull() ?: -1
+                                            if (idx in sharedStrings.indices) sharedStrings[idx] else raw
+                                        } else {
+                                            raw
+                                        }
+                                        if (currentColIndex >= 0) {
+                                            while (rowCells.size < currentColIndex) {
+                                                rowCells.add("")
+                                            }
+                                            if (currentColIndex < rowCells.size) {
+                                                rowCells[currentColIndex] = cellText
+                                            } else {
+                                                rowCells.add(cellText)
+                                            }
+                                        } else {
+                                            rowCells.add(cellText)
+                                        }
+                                        inCell = false
+                                        currentCellValue = null
+                                        currentCellType = null
+                                        currentColIndex = -1
+                                        inV = false
+                                        inIs = false
+                                        inRPh = false
+                                        inT = false
+                                    }
+                                    "row" -> {
+                                        if (rowCells.isNotEmpty()) {
+                                            for (cell in rowCells) {
+                                                val sanitized = cell.replace("\r", " ").replace("\n", " ").trim()
+                                                sb.append("| ").append(sanitized).append(" ")
+                                            }
+                                            sb.append("|\n")
+                                            rowCount++
+                                        }
+                                    }
                                 }
                             }
                         }

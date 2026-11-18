@@ -63,6 +63,14 @@ object MemoryPacketStore {
     }
 
     @Synchronized
+    fun removePacketsByIds(ids: Set<String>) {
+        if (ids.isEmpty()) return
+        _packetsFlow.update { current ->
+            current.filterNot { it.id in ids }
+        }
+    }
+
+    @Synchronized
     fun clear() {
         _packetsFlow.value = emptyList()
         _overflowCount.value = 0L
