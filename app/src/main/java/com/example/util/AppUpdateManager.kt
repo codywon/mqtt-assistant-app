@@ -233,74 +233,78 @@ object AppUpdateManager {
         val rankedChannels = rankChannelsBySpeed(allCandidates)
         var lastException: Exception? = null
 
-        for (channel in rankedChannels) {
+        for ((index, channel) in rankedChannels.withIndex()) {
+            val isLastChannel = (index == rankedChannels.lastIndex)
             try {
-                Log.d(TAG, "Attempting download from channel [${channel.name}]: ${channel.url}")
+                Log.d(TAG, "Attempting download from channel [${channel.name}]: ${channel.url} (isLastChannel=$isLastChannel)")
                 val request = Request.Builder()
                     .url(channel.url)
                     .header("User-Agent", "Mozilla/5.0 (Linux; Android) MQTT-Assistant")
                     .build()
 
-                val response = httpClient.newCall(request).execute()
-                if (!response.isSuccessful) {
-                    response.close()
-                    continue
-                }
+                httpClient.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) {
+                        return@use
+                    }
 
-                val body = response.body ?: continue
-                val contentLength = if (body.contentLength() > 0) body.contentLength() else info.fileSize
+                    val body = response.body ?: return@use
+                    val contentLength = if (body.contentLength() > 0) body.contentLength() else info.fileSize
 
-                body.byteStream().use { input ->
-                    FileOutputStream(targetFile).use { output ->
-                        val buffer = ByteArray(64 * 1024)
-                        var bytesRead: Int
-                        var totalRead = 0L
-                        var lastProgressUiTime = 0L
-                        var speedSampleStartTime = System.currentTimeMillis()
-                        var speedSampleBytes = 0L
-                        var currentSpeedText = "-- KB/s"
-                        val connectionStartTime = System.currentTimeMillis()
+                    body.byteStream().use { input ->
+                        FileOutputStream(targetFile).use { output ->
+                            val buffer = ByteArray(64 * 1024)
+                            var bytesRead: Int
+                            var totalRead = 0L
+                            var lastProgressUiTime = 0L
+                            var speedSampleStartTime = System.currentTimeMillis()
+                            var speedSampleBytes = 0L
+                            var currentSpeedText = "-- KB/s"
+                            val connectionStartTime = System.currentTimeMillis()
 
-                        while (input.read(buffer).also { bytesRead = it } != -1) {
-                            output.write(buffer, 0, bytesRead)
-                            totalRead += bytesRead
-                            speedSampleBytes += bytesRead
+                            while (input.read(buffer).also { bytesRead = it } != -1) {
+                                output.write(buffer, 0, bytesRead)
+                                totalRead += bytesRead
+                                speedSampleBytes += bytesRead
 
-                            val now = System.currentTimeMillis()
+                                val now = System.currentTimeMillis()
 
-                            // 低速熔断看门狗：前 4 秒如果平均速度低于 120 KB/s，主动断开当前通道换更快的通道
-                            val elapsedSec = (now - connectionStartTime) / 1000.0
-                            if (elapsedSec >= 4.0 && totalRead < contentLength * 0.9) {
-                                val avgSpeedKb = (totalRead / 1024.0) / elapsedSec
-                                if (avgSpeedKb < 120.0) {
-                                    Log.w(TAG, "Watchdog triggered: speed ${avgSpeedKb.toInt()} KB/s < 120 KB/s on ${channel.name}")
-                                    throw IOException("当前通道连接速率过低 (${avgSpeedKb.toInt()} KB/s)，自动切换更优通道")
+                                // 低速熔断看门狗：前 4 秒如果平均速度低于 120 KB/s，主动断开当前通道换更快的通道
+                                // 最后一个兜底通道禁用低速熔断，确保弱网现场仍可慢速完成下载
+                                if (!isLastChannel) {
+                                    val elapsedSec = (now - connectionStartTime) / 1000.0
+                                    if (elapsedSec >= 4.0 && totalRead < contentLength * 0.9) {
+                                        val avgSpeedKb = (totalRead / 1024.0) / elapsedSec
+                                        if (avgSpeedKb < 120.0) {
+                                            Log.w(TAG, "Watchdog triggered: speed ${avgSpeedKb.toInt()} KB/s < 120 KB/s on ${channel.name}")
+                                            throw IOException("当前通道连接速率过低 (${avgSpeedKb.toInt()} KB/s)，自动切换更优通道")
+                                        }
+                                    }
+                                }
+
+                                // 采样计算瞬时下载速度（每 400ms 刷新一次速度值）
+                                val sampleElapsedSec = (now - speedSampleStartTime) / 1000.0
+                                if (sampleElapsedSec >= 0.4) {
+                                    val bytesPerSec = (speedSampleBytes / sampleElapsedSec).toLong()
+                                    currentSpeedText = formatSpeed(bytesPerSec)
+                                    speedSampleBytes = 0L
+                                    speedSampleStartTime = now
+                                }
+
+                                // 刷新 UI 进度（约 120ms 一次）
+                                if (now - lastProgressUiTime >= 120 || totalRead == contentLength) {
+                                    lastProgressUiTime = now
+                                    val progress = if (contentLength > 0) {
+                                        (totalRead.toFloat() / contentLength.toFloat()).coerceIn(0f, 1f)
+                                    } else {
+                                        0f
+                                    }
+                                    withContext(Dispatchers.Main) {
+                                        onProgress(progress, totalRead, contentLength, currentSpeedText, channel.name)
+                                    }
                                 }
                             }
-
-                            // 采样计算瞬时下载速度（每 400ms 刷新一次速度值）
-                            val sampleElapsedSec = (now - speedSampleStartTime) / 1000.0
-                            if (sampleElapsedSec >= 0.4) {
-                                val bytesPerSec = (speedSampleBytes / sampleElapsedSec).toLong()
-                                currentSpeedText = formatSpeed(bytesPerSec)
-                                speedSampleBytes = 0L
-                                speedSampleStartTime = now
-                            }
-
-                            // 刷新 UI 进度（约 120ms 一次）
-                            if (now - lastProgressUiTime >= 120 || totalRead == contentLength) {
-                                lastProgressUiTime = now
-                                val progress = if (contentLength > 0) {
-                                    (totalRead.toFloat() / contentLength.toFloat()).coerceIn(0f, 1f)
-                                } else {
-                                    0f
-                                }
-                                withContext(Dispatchers.Main) {
-                                    onProgress(progress, totalRead, contentLength, currentSpeedText, channel.name)
-                                }
-                            }
+                            output.flush()
                         }
-                        output.flush()
                     }
                 }
 
@@ -370,7 +374,18 @@ object AppUpdateManager {
             }
             context.startActivity(intent)
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to open browser", e)
+            Log.e(TAG, "Failed to open browser for url=$url", e)
+            try {
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                cm?.setPrimaryClip(android.content.ClipData.newPlainText("Download URL", url))
+                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                    android.widget.Toast.makeText(
+                        context.applicationContext,
+                        "未检测到可用浏览器，已将下载链接复制到剪贴板",
+                        android.widget.Toast.LENGTH_LONG
+                    ).show()
+                }
+            } catch (_: Exception) {}
         }
     }
 

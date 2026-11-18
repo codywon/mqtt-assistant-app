@@ -1223,7 +1223,7 @@ private fun AiEmptyWelcomeView(
             )
             Text(text = "·", style = TextStyle(fontSize = 10.5.sp, color = OutlineGray))
             Text(
-                text = "${if (gatewayCount > 0) gatewayCount else 1} 台网关在线",
+                text = "$gatewayCount 台网关在线",
                 style = TextStyle(fontSize = 10.5.sp, color = OnSurfaceVariantGray)
             )
             Text(text = "·", style = TextStyle(fontSize = 10.5.sp, color = OutlineGray))

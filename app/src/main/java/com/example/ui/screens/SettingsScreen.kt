@@ -57,6 +57,7 @@ import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -161,6 +162,7 @@ fun SettingsScreen(
 
     var showBrokerDialog by remember { mutableStateOf(false) }
     var editingBroker by remember { mutableStateOf<BrokerProfile?>(null) }
+    var brokerToDelete by remember { mutableStateOf<BrokerProfile?>(null) }
     val aiConfig by viewModel.aiConfig.collectAsState()
     val protocols by viewModel.protocolKnowledgeList.collectAsState()
     var showAiSettingsDialog by remember { mutableStateOf(false) }
@@ -262,9 +264,9 @@ fun SettingsScreen(
                                 showBrokerDialog = true
                             },
                             onDelete = {
-                                viewModel.deleteBroker(profile.id)
+                                brokerToDelete = profile
                             },
-                            canDelete = brokerProfiles.size > 1
+                            canDelete = true
                         )
                     }
                 }
@@ -1234,6 +1236,65 @@ fun SettingsScreen(
         Spacer(modifier = Modifier.height(16.dp))
     }
 
+    // Confirmation dialog for deleting a broker profile (supports selected or last node)
+    brokerToDelete?.let { target ->
+        val isLastNode = brokerProfiles.size <= 1
+        val isSelectedNode = target.id == activeBrokerId
+        val extraNotice = when {
+            isLastNode -> "\n\n注意：这是最后一个节点，删除后将断开连接并暂停重连。"
+            isSelectedNode -> "\n\n注意：该节点当前正在使用，删除后将自动切换至其他节点。"
+            else -> ""
+        }
+        AlertDialog(
+            onDismissRequest = { brokerToDelete = null },
+            shape = RoundedCornerShape(16.dp),
+            containerColor = SurfaceContainerLowest,
+            title = {
+                Text(
+                    text = "确认删除 Broker 节点？",
+                    style = TextStyle(
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = PrimaryBlack
+                    )
+                )
+            },
+            text = {
+                Text(
+                    text = "确定要删除节点「${target.name.ifBlank { target.host }}」(${target.host}:${target.port}) 吗？$extraNotice",
+                    style = TextStyle(
+                        fontSize = 13.5.sp,
+                        lineHeight = 20.sp,
+                        color = OnSurfaceDark
+                    )
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        viewModel.deleteBroker(target.id)
+                        brokerToDelete = null
+                    },
+                    shape = RoundedCornerShape(8.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = PrimaryBlack,
+                        contentColor = OnPrimaryWhite
+                    )
+                ) {
+                    Text("确认删除", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { brokerToDelete = null },
+                    shape = RoundedCornerShape(8.dp)
+                ) {
+                    Text("取消", color = OnSurfaceVariantGray)
+                }
+            }
+        )
+    }
+
     // Modal dialog for editing or adding a broker profile
     if (showBrokerDialog && editingBroker != null) {
         BrokerProfileEditDialog(
@@ -1369,7 +1430,7 @@ private fun BrokerNodeCard(
                             modifier = Modifier.size(15.dp)
                         )
                     }
-                    if (canDelete && !isSelected) {
+                    if (canDelete) {
                         IconButton(
                             onClick = onDelete,
                             modifier = Modifier.size(28.dp).testTag("delete_broker_${profile.id}")

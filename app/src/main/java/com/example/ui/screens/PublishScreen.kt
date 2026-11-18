@@ -562,12 +562,25 @@ private fun PublishConfigModalDialog(
     var qos by remember { mutableIntStateOf(initialPreset.qos) }
     var retain by remember { mutableStateOf(initialPreset.retain) }
     var payload by remember { mutableStateOf(initialPreset.payload) }
+    // TODO(integrator): bind isHexMode to initialPreset.isHex
+    var isHexMode by remember { mutableStateOf(false) }
 
     val validation = remember(topic) {
         if (topic.isBlank()) null else MqttTopicUtil.validatePublishTopic(topic.trim())
     }
+    val hexAnalysis = remember(payload, isHexMode) {
+        if (isHexMode) analyzeHexPayload(payload) else null
+    }
+    val canSubmit = topic.isNotBlank() && (validation?.isValid != false) && (!isHexMode || hexAnalysis?.isValid != false)
 
-    fun formatJson() {
+    fun formatPayload() {
+        if (isHexMode) {
+            val analysis = analyzeHexPayload(payload)
+            if (analysis.isValid && analysis.normalizedHex.isNotEmpty()) {
+                payload = analysis.normalizedHex
+            }
+            return
+        }
         val current = payload.trim()
         try {
             if (current.startsWith("{") && current.endsWith("}")) {
@@ -850,20 +863,58 @@ private fun PublishConfigModalDialog(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(
-                            text = "消息载荷 (Payload)",
-                            style = TextStyle(fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = OnSurfaceDark)
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = "消息载荷",
+                                style = TextStyle(fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = OnSurfaceDark)
+                            )
+                            Row(
+                                modifier = Modifier
+                                    .height(24.dp)
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(SurfaceContainerLow)
+                                    .padding(2.dp)
+                                    .testTag("publish_format_toggle"),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                listOf(false to "TEXT", true to "HEX").forEach { (hexFlag, label) ->
+                                    val selected = isHexMode == hexFlag
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxHeight()
+                                            .clip(RoundedCornerShape(4.dp))
+                                            .background(if (selected) PrimaryBlack else Color.Transparent)
+                                            .clickable { isHexMode = hexFlag }
+                                            .padding(horizontal = 8.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = label,
+                                            style = TextStyle(
+                                                fontFamily = FontFamily.Monospace,
+                                                fontSize = 10.sp,
+                                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                                color = if (selected) OnPrimaryWhite else OnSurfaceVariantGray,
+                                                platformStyle = PlatformTextStyle(includeFontPadding = false)
+                                            )
+                                        )
+                                    }
+                                }
+                            }
+                        }
                         Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                             TextButton(
-                                onClick = { formatJson() },
+                                onClick = { formatPayload() },
                                 contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
                                 modifier = Modifier.height(24.dp)
                             ) {
                                 Text("格式化", style = TextStyle(fontSize = 11.sp, color = PrimaryBlack, fontWeight = FontWeight.Bold))
                             }
                             TextButton(
-                                onClick = { payload = "{}" },
+                                onClick = { payload = if (isHexMode) "" else "{}" },
                                 contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
                                 modifier = Modifier.height(24.dp)
                             ) {
@@ -879,7 +930,7 @@ private fun PublishConfigModalDialog(
                             .clip(RoundedCornerShape(8.dp))
                             .border(
                                 width = 0.7.dp,
-                                color = SurfaceContainerDefault,
+                                color = if (isHexMode && hexAnalysis?.isValid == false) Color(0xFFDC2626) else SurfaceContainerDefault,
                                 shape = RoundedCornerShape(8.dp)
                             )
                             .background(SurfaceContainerLow.copy(alpha = 0.5f))
@@ -899,7 +950,11 @@ private fun PublishConfigModalDialog(
                             decorationBox = { innerTextField ->
                                 if (payload.isEmpty()) {
                                     Text(
-                                        text = "输入消息载荷 (支持 JSON、文本或变量宏)",
+                                        text = if (isHexMode) {
+                                            "输入十六进制字节，如：AA 55 01 02 0A"
+                                        } else {
+                                            "输入消息载荷 (支持 JSON、文本或变量宏)"
+                                        },
                                         style = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 12.sp, color = OutlineGray)
                                     )
                                 }
@@ -907,9 +962,48 @@ private fun PublishConfigModalDialog(
                             }
                         )
                     }
+
+                    if (isHexMode && hexAnalysis != null) {
+                        Text(
+                            text = when {
+                                !hexAnalysis.isValid -> hexAnalysis.errorMessage ?: "HEX 格式有误"
+                                hexAnalysis.byteCount == 0 -> "0 字节 · 请输入十六进制字节流"
+                                else -> "有效载荷：${hexAnalysis.byteCount} 字节 (HEX)"
+                            },
+                            style = TextStyle(
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 10.5.sp,
+                                color = if (!hexAnalysis.isValid) Color(0xFFDC2626) else OnSurfaceVariantGray
+                            ),
+                            modifier = Modifier.testTag("publish_hex_feedback")
+                        )
+                    }
                 }
 
                 // 5. 底部流线型单行操作栏 (极简、规整、无多层堆叠)
+                fun buildTargetPreset(forDuplicate: Boolean = false): PublishPreset {
+                    val resolvedPayload = if (isHexMode && hexAnalysis?.isValid == true) {
+                        hexAnalysis.normalizedHex
+                    } else {
+                        payload
+                    }
+                    val trimmedTopic = topic.trim()
+                    val resolvedName = if (forDuplicate) {
+                        if (name.isNotBlank()) "$name (副本)" else "${trimmedTopic.substringAfterLast('/')} (副本)"
+                    } else {
+                        name.ifBlank { trimmedTopic.substringAfterLast('/') }
+                    }
+                    // TODO(integrator): pass isHex = isHexMode
+                    return initialPreset.copy(
+                        id = if (forDuplicate) UUID.randomUUID().toString() else initialPreset.id,
+                        name = resolvedName,
+                        topic = trimmedTopic,
+                        qos = qos,
+                        retain = retain,
+                        payload = resolvedPayload
+                    )
+                }
+
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -919,18 +1013,8 @@ private fun PublishConfigModalDialog(
                 ) {
                     if (!isNew) {
                         OutlinedButton(
-                            onClick = {
-                                val duplicated = initialPreset.copy(
-                                    id = UUID.randomUUID().toString(),
-                                    name = if (name.isNotBlank()) "$name (副本)" else "${topic.substringAfterLast('/')} (副本)",
-                                    topic = topic.trim(),
-                                    qos = qos,
-                                    retain = retain,
-                                    payload = payload
-                                )
-                                onSave(duplicated)
-                            },
-                            enabled = topic.isNotBlank() && (validation?.isValid != false),
+                            onClick = { onSave(buildTargetPreset(forDuplicate = true)) },
+                            enabled = canSubmit,
                             shape = RoundedCornerShape(8.dp),
                             border = BorderStroke(0.7.dp, OutlineVariantLight),
                             colors = ButtonDefaults.outlinedButtonColors(contentColor = PrimaryBlack),
@@ -968,17 +1052,8 @@ private fun PublishConfigModalDialog(
                     }
 
                     Button(
-                        onClick = {
-                            val updated = initialPreset.copy(
-                                topic = topic.trim(),
-                                name = name.ifBlank { topic.substringAfterLast('/') },
-                                qos = qos,
-                                retain = retain,
-                                payload = payload
-                            )
-                            onSave(updated)
-                        },
-                        enabled = topic.isNotBlank() && (validation?.isValid != false),
+                        onClick = { onSave(buildTargetPreset()) },
+                        enabled = canSubmit,
                         shape = RoundedCornerShape(8.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = SurfaceContainerLow,
@@ -998,17 +1073,8 @@ private fun PublishConfigModalDialog(
                     }
 
                     Button(
-                        onClick = {
-                            val updated = initialPreset.copy(
-                                topic = topic.trim(),
-                                name = name.ifBlank { topic.substringAfterLast('/') },
-                                qos = qos,
-                                retain = retain,
-                                payload = payload
-                            )
-                            onDirectPublish(updated)
-                        },
-                        enabled = topic.isNotBlank() && (validation?.isValid != false),
+                        onClick = { onDirectPublish(buildTargetPreset()) },
+                        enabled = canSubmit,
                         shape = RoundedCornerShape(8.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = PrimaryBlack,
@@ -1024,7 +1090,7 @@ private fun PublishConfigModalDialog(
                         Icon(
                             imageVector = Icons.AutoMirrored.Filled.Send,
                             contentDescription = null,
-                            tint = if (topic.isNotBlank() && (validation?.isValid != false)) OnPrimaryWhite else OutlineGray,
+                            tint = if (canSubmit) OnPrimaryWhite else OutlineGray,
                             modifier = Modifier.size(12.dp)
                         )
                         Spacer(modifier = Modifier.width(3.dp))
@@ -1033,7 +1099,7 @@ private fun PublishConfigModalDialog(
                             style = TextStyle(
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Bold,
-                                color = if (topic.isNotBlank() && (validation?.isValid != false)) OnPrimaryWhite else OutlineGray
+                                color = if (canSubmit) OnPrimaryWhite else OutlineGray
                             )
                         )
                     }
@@ -1041,4 +1107,46 @@ private fun PublishConfigModalDialog(
             }
         }
     }
+}
+
+private data class HexPayloadAnalysis(
+    val isValid: Boolean,
+    val byteCount: Int,
+    val normalizedHex: String,
+    val errorMessage: String? = null
+)
+
+private fun analyzeHexPayload(raw: String): HexPayloadAnalysis {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) {
+        return HexPayloadAnalysis(isValid = true, byteCount = 0, normalizedHex = "")
+    }
+    val tokens = trimmed.split(Regex("[\\s,\\-]+")).filter { it.isNotEmpty() }
+    val hexDigits = StringBuilder()
+    for (token in tokens) {
+        val clean = token.removePrefix("0x").removePrefix("0X")
+        if (clean.isEmpty() || !clean.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) {
+            return HexPayloadAnalysis(
+                isValid = false,
+                byteCount = 0,
+                normalizedHex = trimmed,
+                errorMessage = "HEX 格式有误：仅支持 0-9 / A-F"
+            )
+        }
+        if (clean.length % 2 != 0) {
+            return HexPayloadAnalysis(
+                isValid = false,
+                byteCount = 0,
+                normalizedHex = trimmed,
+                errorMessage = "HEX 字节长度须为偶数位 (如 AA 55 01)"
+            )
+        }
+        hexDigits.append(clean.uppercase())
+    }
+    val digits = hexDigits.toString()
+    return HexPayloadAnalysis(
+        isValid = true,
+        byteCount = digits.length / 2,
+        normalizedHex = digits.chunked(2).joinToString(" ")
+    )
 }

@@ -1024,7 +1024,7 @@ private fun MessageDetailsModalDialog(
                         )
                         if (packet.packetSeq.isNotEmpty()) {
                             Text(
-                                text = "#${packet.packetSeq}",
+                                text = if (packet.packetSeq.startsWith("#")) packet.packetSeq else "#${packet.packetSeq}",
                                 style = TextStyle(
                                     fontFamily = FontFamily.Monospace,
                                     fontSize = 12.sp,

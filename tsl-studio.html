@@ -4,8 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>TSL 物模型可视化工作室 · MQTT Assistant</title>
-  <!-- 离线零依赖样式与二维码库 -->
-  <script src="https://cdn.jsdelivr.net/npm/qrcodejs@1.0.0/qrcode.min.js"></script>
+  <!-- 纯原生离线零依赖实现：无需加载任何外部 CDN -->
   <style>
     :root {
       --primary: #1E293B;
@@ -71,7 +70,9 @@
 
     .step-box { background: #F1F5F9; border-left: 4px solid var(--accent); padding: 10px 14px; border-radius: 0 6px 6px 0; font-size: 13px; }
     .prompt-container { background: #1E293B; color: #F8FAFC; padding: 12px; border-radius: 6px; font-size: 12px; font-family: monospace; white-space: pre-wrap; max-height: 220px; overflow-y: auto; line-height: 1.4; border: 1px solid #334155; }
-    #qrcode { padding: 12px; background: white; border: 1px solid var(--border); border-radius: 8px; margin: 0 auto; }
+    .token-box { width: 100%; background: #0F172A; color: #E2E8F0; border: 1px solid #334155; border-radius: 6px; padding: 10px; font-family: monospace; font-size: 12px; word-break: break-all; resize: vertical; }
+    .share-status { font-size: 12px; font-weight: 600; padding: 6px 10px; border-radius: 6px; background: #DCFCE7; color: #166534; }
+    .share-status.fallback { background: #FEF3C7; color: #92400E; }
   </style>
 </head>
 <body>
@@ -89,7 +90,7 @@
       <button onclick="loadTemplate('json')">🌐 JSON 模板</button>
       <button onclick="exportCHeader()">🖥️ 导出 C 头文件</button>
       <button onclick="exportPythonScript()">🐍 导出 Python 脚本</button>
-      <button class="primary" onclick="showQrModal()">📱 手机扫码导入</button>
+      <button class="primary" onclick="openShareModal()">📲 手机口令 / JSON 分享</button>
       <button class="primary" onclick="exportJson()">💾 导出 .tsl.json</button>
     </div>
   </header>
@@ -126,18 +127,21 @@
             <tr>
               <th style="width: 125px;">字段名</th>
               <th style="width: 110px;">标识符</th>
-              <th style="width: 50px;">偏移</th>
-              <th style="width: 50px;">长度</th>
-              <th style="width: 105px;">类型</th>
+              <th class="hex-only-col" style="width: 50px;">偏移</th>
+              <th class="hex-only-col" style="width: 50px;">长度</th>
+              <th style="width: 125px;">类型</th>
               <th style="width: 55px;">倍率</th>
               <th style="width: 50px;">单位</th>
               <th style="width: 65px;">上限告警</th>
-              <th style="width: 75px;">掩码告警</th>
+              <th class="hex-only-col" style="width: 75px;">掩码告警</th>
               <th style="width: 35px;">操作</th>
             </tr>
           </thead>
           <tbody id="fieldBody"></tbody>
         </table>
+      </div>
+      <div id="formatHint" style="font-size: 11.5px; color: var(--text-muted);">
+        HEX 模式：按字节偏移量 (Offset) 与数据长度切分二进制帧。
       </div>
     </div>
 
@@ -149,7 +153,7 @@
       </div>
 
       <div class="form-group">
-        <label>现场测试 Hex 报文 (支持带空格/连字符)</label>
+        <label id="testPayloadLabel">现场测试 Hex 报文 (支持带空格/连字符)</label>
         <textarea id="testPayload" rows="3" placeholder="例如: AA 55 01 02 78 8C 5A 01 6D">AA 55 01 02 78 8C 5A 01 6D</textarea>
       </div>
 
@@ -266,23 +270,90 @@
   </div>
 </div>
 
-<!-- 2. 扫码导入弹窗 -->
-<div id="qrcode-modal" class="modal-overlay" onclick="closeQrModal(event)">
-  <div class="modal-card" style="max-width: 380px; text-align: center;" onclick="event.stopPropagation()">
+<!-- 2. 离线协议口令 & JSON 分享导入弹窗 -->
+<div id="share-modal" class="modal-overlay" onclick="closeShareModal(event)">
+  <div class="modal-card" style="max-width: 640px;" onclick="event.stopPropagation()">
     <div class="modal-header">
-      <h3 style="width: 100%;">手机 App 扫码一键导入</h3>
+      <h3 style="display: flex; align-items: center; gap: 8px;">
+        <span>📲 离线导入手机 App</span>
+        <span class="badge">100% 离线零外部请求</span>
+      </h3>
+      <button style="border: none; font-size: 18px; padding: 4px 8px;" onclick="closeShareModal()">×</button>
     </div>
-    <div class="modal-body" style="align-items: center;">
-      <p style="font-size: 12.5px; color: var(--text-muted);">打开手机端「MQTT 助手」协议管理，点击右上角「扫一扫」即可将此协议瞬间同步入库。</p>
-      <div id="qrcode"></div>
+    <div class="modal-body">
+      <div class="step-box">
+        <strong>Android 端导入路径：</strong><br>
+        打开手机端「MQTT Assistant」→ <strong>AI 分析 → 协议工程库 → 粘贴协议口令或 JSON 导入</strong>（也可在「私有协议规则库」点击「粘贴文本」或「导入 JSON」）。
+      </div>
+
+      <div id="shareTokenStatus" class="share-status">正在生成压缩协议口令...</div>
+
+      <div class="form-group">
+        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px;">
+          <label style="font-weight: 700; color: var(--primary);">① 协议口令 (#MQTT-PROTO#: GZIP+Base64)</label>
+          <button class="primary" id="copyTokenBtn" style="padding: 4px 10px; font-size: 12px;" onclick="copyShareToken()">📋 复制协议口令</button>
+        </div>
+        <textarea id="shareTokenText" class="token-box" rows="3" readonly placeholder="生成中..."></textarea>
+      </div>
+
+      <div class="form-group">
+        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px;">
+          <label style="font-weight: 700; color: var(--primary);">② 标准 TSL JSON (通用兼容格式)</label>
+          <button style="padding: 4px 10px; font-size: 12px;" onclick="copyShareJson()">📄 复制 TSL JSON</button>
+        </div>
+        <textarea id="shareJsonText" class="token-box" rows="6" readonly></textarea>
+      </div>
     </div>
-    <div class="modal-footer" style="justify-content: center;">
-      <button class="primary" style="width: 100%;" onclick="closeQrModal()">完成关闭</button>
+    <div class="modal-footer">
+      <button onclick="exportJson()">💾 另存为 .tsl.json</button>
+      <button class="primary" onclick="closeShareModal()">完成关闭</button>
     </div>
   </div>
 </div>
 
 <script>
+  // HTML 实体转义，防止字段名称/标识符/单元等用户输入破坏属性或注入 XSS
+  function escapeHtml(str) {
+    if (str === null || str === undefined) return "";
+    return String(str)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function sanitizeIdentifier(raw, fallback) {
+    let cleaned = String(raw || "").replace(/[^a-zA-Z0-9_]+/g, "_").replace(/^_+|_+$/g, "");
+    if (!cleaned) cleaned = fallback || "field";
+    if (/^[0-9]/.test(cleaned)) cleaned = "f_" + cleaned;
+    return cleaned;
+  }
+
+  function getFieldByteLength(f) {
+    switch (f.type) {
+      case "uint8":
+      case "int8":
+        return 1;
+      case "uint16_be":
+      case "uint16_le":
+      case "int16_be":
+      case "int16_le":
+        return 2;
+      case "uint32_be":
+      case "uint32_le":
+      case "int32_be":
+      case "int32_le":
+      case "float32_be":
+      case "float32_le":
+        return 4;
+      case "ascii":
+        return Math.max(1, parseInt(f.length, 10) || 1);
+      default:
+        return 0;
+    }
+  }
+
   // 模板定义
   const templates = {
     vital: {
@@ -316,13 +387,66 @@
       matchTopic: "+/+/telemetry",
       fields: [
         { name: "温度", id: "temperature", offset: 0, length: 0, type: "json_number", scale: 1, unit: "℃", warnMax: 60, alarmBitmask: null },
-        { name: "湿度", id: "humidity", offset: 0, length: 0, type: "json_number", scale: 1, unit: "%RH", warnMax: 95, alarmBitmask: null }
+        { name: "湿度", id: "humidity", offset: 0, length: 0, type: "json_number", scale: 1, unit: "%RH", warnMax: 95, alarmBitmask: null },
+        { name: "运行状态", id: "status", offset: 0, length: 0, type: "json_string", scale: 1, unit: "", warnMax: null, alarmBitmask: null }
       ],
-      sample: '{"temperature": 26.5, "humidity": 68}'
+      sample: '{"temperature": 26.5, "humidity": 68, "status": "normal"}'
     }
   };
 
   let currentFields = [];
+
+  function syncFormatUi() {
+    const format = document.getElementById("protoFormat").value;
+    const isHex = format === "HEX";
+
+    document.querySelectorAll(".hex-only-col").forEach(el => {
+      el.style.display = isHex ? "" : "none";
+    });
+
+    const label = document.getElementById("testPayloadLabel");
+    const textarea = document.getElementById("testPayload");
+    const hint = document.getElementById("formatHint");
+    if (isHex) {
+      if (label) label.textContent = "现场测试 Hex 报文 (支持带空格/连字符)";
+      if (textarea) textarea.placeholder = "例如: AA 55 01 02 78 8C 5A 01 6D";
+      if (hint) hint.textContent = "HEX 模式：按字节偏移量 (Offset) 与数据长度切分二进制帧。";
+    } else {
+      if (label) label.textContent = "现场测试 JSON 报文 (标准 JSON 对象)";
+      if (textarea) textarea.placeholder = '例如: {"temperature": 26.5, "humidity": 68, "status": "normal"}';
+      if (hint) hint.textContent = "JSON 模式：按标识符 (Identifier) 提取 JSON 键值，无需配置字节偏移与长度。";
+    }
+  }
+
+  function onFormatChange() {
+    const format = document.getElementById("protoFormat").value;
+    if (format === "JSON") {
+      currentFields.forEach(f => {
+        if (f.type !== "json_number" && f.type !== "json_string") {
+          f.type = f.type === "ascii" ? "json_string" : "json_number";
+        }
+      });
+    } else {
+      currentFields.forEach(f => {
+        if (f.type === "json_number") {
+          f.type = "uint8";
+          if (!f.length) f.length = 1;
+        } else if (f.type === "json_string") {
+          f.type = "ascii";
+          if (!f.length) f.length = 8;
+        }
+      });
+    }
+    renderFields();
+    const payload = document.getElementById("testPayload").value.trim();
+    if (payload) {
+      runTest();
+    } else {
+      document.getElementById("resultBody").innerHTML = '<tr><td colspan="3" style="text-align: center; color: var(--text-muted);">点击右上角「立即解析」查看物理量</td></tr>';
+      document.getElementById("testStatus").className = "ok-badge";
+      document.getElementById("testStatus").textContent = "就绪";
+    }
+  }
 
   function loadTemplate(key) {
     const t = templates[key];
@@ -337,12 +461,16 @@
   }
 
   function addField() {
+    const format = document.getElementById("protoFormat").value;
+    const isJson = format === "JSON";
+    const last = currentFields[currentFields.length - 1];
+    const nextOffset = last ? ((parseInt(last.offset, 10) || 0) + (getFieldByteLength(last) || parseInt(last.length, 10) || 1)) : 0;
     currentFields.push({
       name: "新指标",
       id: "metric_" + (currentFields.length + 1),
-      offset: currentFields.length > 0 ? (currentFields[currentFields.length - 1].offset + (currentFields[currentFields.length - 1].length || 1)) : 0,
-      length: 1,
-      type: "uint8",
+      offset: isJson ? 0 : nextOffset,
+      length: isJson ? 0 : 1,
+      type: isJson ? "json_number" : "uint8",
       scale: 1,
       unit: "",
       warnMax: null,
@@ -361,42 +489,65 @@
   function renderFields() {
     const tbody = document.getElementById("fieldBody");
     tbody.innerHTML = "";
+    const typeOptions = [
+      ["uint8", "uint8 (1B)"],
+      ["int8", "int8 (1B)"],
+      ["uint16_be", "uint16_be (2B大端)"],
+      ["uint16_le", "uint16_le (2B小端)"],
+      ["int16_be", "int16_be (2B大端)"],
+      ["int16_le", "int16_le (2B小端)"],
+      ["uint32_be", "uint32_be (4B大端)"],
+      ["uint32_le", "uint32_le (4B小端)"],
+      ["int32_be", "int32_be (4B大端)"],
+      ["int32_le", "int32_le (4B小端)"],
+      ["float32_be", "float32_be (4B大端浮点)"],
+      ["float32_le", "float32_le (4B小端浮点)"],
+      ["ascii", "ascii (字符串)"],
+      ["json_number", "json_number (数值)"],
+      ["json_string", "json_string (文本)"]
+    ];
+
     currentFields.forEach((f, idx) => {
       const tr = document.createElement("tr");
       const hexBitmask = (f.alarmBitmask != null && f.alarmBitmask > 0)
         ? "0x" + f.alarmBitmask.toString(16).toUpperCase()
         : "";
+      const optionsHtml = typeOptions.map(([val, label]) =>
+        `<option value="${escapeHtml(val)}" ${f.type === val ? "selected" : ""}>${escapeHtml(label)}</option>`
+      ).join("");
+
       tr.innerHTML = `
-        <td><input type="text" value="${f.name}" onchange="updateField(${idx}, 'name', this.value)"></td>
-        <td><input type="text" value="${f.id}" onchange="updateField(${idx}, 'id', this.value)"></td>
-        <td><input type="number" value="${f.offset}" onchange="updateField(${idx}, 'offset', parseInt(this.value)||0)"></td>
-        <td><input type="number" value="${f.length}" onchange="updateField(${idx}, 'length', parseInt(this.value)||1)"></td>
+        <td><input type="text" value="${escapeHtml(f.name)}" onchange="updateField(${idx}, 'name', this.value)"></td>
+        <td><input type="text" value="${escapeHtml(f.id)}" onchange="updateField(${idx}, 'id', this.value)"></td>
+        <td class="hex-only-col"><input type="number" value="${escapeHtml(f.offset)}" onchange="updateField(${idx}, 'offset', parseInt(this.value, 10) || 0)"></td>
+        <td class="hex-only-col"><input type="number" value="${escapeHtml(f.length)}" onchange="updateField(${idx}, 'length', parseInt(this.value, 10) || 1)"></td>
         <td>
           <select onchange="updateField(${idx}, 'type', this.value)">
-            <option value="uint8" ${f.type==='uint8'?'selected':''}>uint8 (1B)</option>
-            <option value="int8" ${f.type==='int8'?'selected':''}>int8 (1B)</option>
-            <option value="uint16_be" ${f.type==='uint16_be'?'selected':''}>uint16_be (2B大端)</option>
-            <option value="uint16_le" ${f.type==='uint16_le'?'selected':''}>uint16_le (2B小端)</option>
-            <option value="int16_be" ${f.type==='int16_be'?'selected':''}>int16_be (2B大端)</option>
-            <option value="int16_le" ${f.type==='int16_le'?'selected':''}>int16_le (2B小端)</option>
-            <option value="float32_be" ${f.type==='float32_be'?'selected':''}>float32_be (4B浮点)</option>
-            <option value="ascii" ${f.type==='ascii'?'selected':''}>ascii (字符串)</option>
-            <option value="json_number" ${f.type==='json_number'?'selected':''}>json_number</option>
+            ${optionsHtml}
           </select>
         </td>
-        <td><input type="number" step="0.01" value="${f.scale}" onchange="updateField(${idx}, 'scale', parseFloat(this.value)||1)"></td>
-        <td><input type="text" value="${f.unit}" onchange="updateField(${idx}, 'unit', this.value)"></td>
-        <td><input type="number" value="${f.warnMax != null ? f.warnMax : ''}" placeholder="无" onchange="updateField(${idx}, 'warnMax', this.value ? parseFloat(this.value) : null)"></td>
-        <td><input type="text" value="${hexBitmask}" placeholder="如 0x02" onchange="updateBitmask(${idx}, this.value)"></td>
+        <td><input type="number" step="0.01" value="${escapeHtml(f.scale)}" onchange="updateField(${idx}, 'scale', isNaN(parseFloat(this.value)) ? 1 : parseFloat(this.value))"></td>
+        <td><input type="text" value="${escapeHtml(f.unit)}" onchange="updateField(${idx}, 'unit', this.value)"></td>
+        <td><input type="number" value="${escapeHtml(f.warnMax != null ? f.warnMax : '')}" placeholder="无" onchange="updateField(${idx}, 'warnMax', this.value !== '' ? parseFloat(this.value) : null)"></td>
+        <td class="hex-only-col"><input type="text" value="${escapeHtml(hexBitmask)}" placeholder="如 0x02" onchange="updateBitmask(${idx}, this.value)"></td>
         <td><button class="danger" style="padding: 2px 6px;" onclick="deleteField(${idx})">×</button></td>
       `;
       tbody.appendChild(tr);
     });
+    syncFormatUi();
     updateJsonPreview();
   }
 
   function updateField(idx, key, val) {
     currentFields[idx][key] = val;
+    if (key === "type") {
+      const fixedLen = getFieldByteLength(currentFields[idx]);
+      if (fixedLen > 0 && currentFields[idx].type !== "ascii") {
+        currentFields[idx].length = fixedLen;
+        renderFields();
+        return;
+      }
+    }
     updateJsonPreview();
   }
 
@@ -427,13 +578,16 @@
         const item = {
           identifier: f.id,
           name: f.name,
-          offset: f.offset,
-          length: f.length,
+          offset: parseInt(f.offset, 10) || 0,
+          length: parseInt(f.length, 10) || 0,
           type: f.type,
-          scale: f.scale,
-          unit: f.unit,
-          warnMax: f.warnMax
+          scale: f.scale !== undefined && f.scale !== null ? f.scale : 1,
+          unit: f.unit || "",
+          warnMax: f.warnMax !== undefined ? f.warnMax : null
         };
+        if (f.jsonPath) {
+          item.jsonPath = f.jsonPath;
+        }
         if (f.alarmBitmask != null) {
           item.alarmBitmask = f.alarmBitmask;
         }
@@ -450,6 +604,39 @@
     document.getElementById("jsonPreview").textContent = JSON.stringify(obj, null, 2);
   }
 
+  function resolveJsonValue(obj, path) {
+    if (!obj || !path) return undefined;
+    const normalized = String(path).replace(/\[/g, ".").replace(/\]/g, "");
+    const parts = normalized.split(".").filter(Boolean);
+    let cur = obj;
+    for (const part of parts) {
+      if (cur === null || cur === undefined || typeof cur !== "object") {
+        return undefined;
+      }
+      if (Array.isArray(cur)) {
+        const idx = parseInt(part, 10);
+        if (isNaN(idx) || idx < 0 || idx >= cur.length) return undefined;
+        cur = cur[idx];
+      } else if (Object.prototype.hasOwnProperty.call(cur, part)) {
+        cur = cur[part];
+      } else {
+        return undefined;
+      }
+    }
+    return cur;
+  }
+
+  function formatScaledNumeric(rawVal, scale, fieldType) {
+    const s = (scale !== undefined && scale !== null && !isNaN(scale)) ? Number(scale) : 1;
+    const scaledNum = rawVal * s;
+    const scaleStr = String(s);
+    const scaleDecimals = scaleStr.includes(".") ? scaleStr.split(".")[1].length : 0;
+    const isFloat = String(fieldType || "").startsWith("float");
+    const decimals = isFloat ? Math.max(2, scaleDecimals) : Math.min(6, scaleDecimals);
+    const display = decimals > 0 ? scaledNum.toFixed(decimals) : String(Math.round(scaledNum));
+    return { numeric: scaledNum, display };
+  }
+
   function runTest() {
     const payload = document.getElementById("testPayload").value.trim();
     const format = document.getElementById("protoFormat").value;
@@ -459,34 +646,94 @@
     try {
       if (format === "HEX") {
         const hexCleaned = payload.replace(/0x/gi, "").replace(/[\s\-,]/g, "");
-        if (hexCleaned.length % 2 !== 0) throw new Error("HEX 长度不符合偶数字节规范");
-        const bytes = [];
-        for (let i = 0; i < hexCleaned.length; i += 2) {
-          bytes.push(parseInt(hexCleaned.substr(i, 2), 16));
+        if (!hexCleaned || hexCleaned.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(hexCleaned)) {
+          throw new Error("HEX 长度或字符不符合偶数字节规范");
         }
+        const byteArr = new Uint8Array(hexCleaned.length / 2);
+        for (let i = 0; i < hexCleaned.length; i += 2) {
+          byteArr[i / 2] = parseInt(hexCleaned.substr(i, 2), 16);
+        }
+        const view = new DataView(byteArr.buffer);
+        const textDecoder = new TextDecoder("ascii");
 
         let hasAnyWarn = false;
         currentFields.forEach(f => {
-          let rawVal = 0;
-          if (f.offset >= bytes.length) return;
-          if (f.type === "uint8") {
-            rawVal = bytes[f.offset];
-          } else if (f.type === "int8") {
-            rawVal = bytes[f.offset] > 127 ? bytes[f.offset] - 256 : bytes[f.offset];
-          } else if (f.type === "uint16_be") {
-            rawVal = (bytes[f.offset] << 8) | bytes[f.offset + 1];
-          } else if (f.type === "uint16_le") {
-            rawVal = bytes[f.offset] | (bytes[f.offset + 1] << 8);
-          } else if (f.type === "int16_be") {
-            const v = (bytes[f.offset] << 8) | bytes[f.offset + 1];
-            rawVal = v > 32767 ? v - 65536 : v;
+          if (f.type === "json_number" || f.type === "json_string") {
+            return;
+          }
+          const offset = Math.max(0, parseInt(f.offset, 10) || 0);
+          const reqLen = getFieldByteLength(f);
+          if (offset + reqLen > byteArr.length) {
+            const tr = document.createElement("tr");
+            tr.innerHTML = `
+              <td>${escapeHtml(f.name)}</td>
+              <td class="val-cell" style="color: var(--text-muted);">-</td>
+              <td><span class="warn-badge">越界 (需 ${offset + reqLen}B)</span></td>
+            `;
+            resultBody.appendChild(tr);
+            return;
           }
 
-          const scaled = (rawVal * f.scale).toFixed(f.scale < 1 ? 1 : 0);
-          const isWarnMax = f.warnMax != null && parseFloat(scaled) > f.warnMax;
+          if (f.type === "ascii") {
+            const strVal = textDecoder.decode(byteArr.subarray(offset, offset + reqLen)).replace(/\0+$/, "");
+            const tr = document.createElement("tr");
+            tr.innerHTML = `
+              <td>${escapeHtml(f.name)}</td>
+              <td class="val-cell">${escapeHtml(strVal)} ${escapeHtml(f.unit)}</td>
+              <td><span class="ok-badge">正常</span></td>
+            `;
+            resultBody.appendChild(tr);
+            return;
+          }
+
+          let rawVal = 0;
+          switch (f.type) {
+            case "uint8":
+              rawVal = view.getUint8(offset);
+              break;
+            case "int8":
+              rawVal = view.getInt8(offset);
+              break;
+            case "uint16_be":
+              rawVal = view.getUint16(offset, false);
+              break;
+            case "uint16_le":
+              rawVal = view.getUint16(offset, true);
+              break;
+            case "int16_be":
+              rawVal = view.getInt16(offset, false);
+              break;
+            case "int16_le":
+              rawVal = view.getInt16(offset, true);
+              break;
+            case "uint32_be":
+              rawVal = view.getUint32(offset, false);
+              break;
+            case "uint32_le":
+              rawVal = view.getUint32(offset, true);
+              break;
+            case "int32_be":
+              rawVal = view.getInt32(offset, false);
+              break;
+            case "int32_le":
+              rawVal = view.getInt32(offset, true);
+              break;
+            case "float32_be":
+              rawVal = view.getFloat32(offset, false);
+              break;
+            case "float32_le":
+              rawVal = view.getFloat32(offset, true);
+              break;
+            default:
+              rawVal = view.getUint8(offset);
+              break;
+          }
+
+          const { numeric: scaledNum, display: scaledDisplay } = formatScaledNumeric(rawVal, f.scale, f.type);
+          const isWarnMax = f.warnMax != null && scaledNum > f.warnMax;
           let isBitmaskAlarm = false;
-          if (f.alarmBitmask != null && f.alarmBitmask > 0) {
-            if ((rawVal & f.alarmBitmask) !== 0) {
+          if (f.alarmBitmask != null && f.alarmBitmask > 0 && !String(f.type).startsWith("float")) {
+            if (((rawVal >>> 0) & (f.alarmBitmask >>> 0)) !== 0) {
               isBitmaskAlarm = true;
             }
           }
@@ -497,16 +744,16 @@
           let badgeHtml = '<span class="ok-badge">正常</span>';
           if (isBitmaskAlarm) {
             const hexRaw = "0x" + (rawVal >>> 0).toString(16).toUpperCase();
-            const hexMask = "0x" + f.alarmBitmask.toString(16).toUpperCase();
-            badgeHtml = `<span class="warn-badge">⚠️ 位告警 (${hexRaw}&${hexMask})</span>`;
+            const hexMask = "0x" + (f.alarmBitmask >>> 0).toString(16).toUpperCase();
+            badgeHtml = `<span class="warn-badge">⚠️ 位告警 (${escapeHtml(hexRaw)}&amp;${escapeHtml(hexMask)})</span>`;
           } else if (isWarnMax) {
-            badgeHtml = `<span class="warn-badge">⚠️ 超过上限 ${f.warnMax}</span>`;
+            badgeHtml = `<span class="warn-badge">⚠️ 超过上限 ${escapeHtml(f.warnMax)}</span>`;
           }
 
           const tr = document.createElement("tr");
           tr.innerHTML = `
-            <td>${f.name}</td>
-            <td class="val-cell" style="color: ${isWarn ? '#DC2626' : '#0F172A'}">${scaled} ${f.unit}</td>
+            <td>${escapeHtml(f.name)}</td>
+            <td class="val-cell" style="color: ${isWarn ? '#DC2626' : '#0F172A'}">${escapeHtml(scaledDisplay)} ${escapeHtml(f.unit)}</td>
             <td>${badgeHtml}</td>
           `;
           resultBody.appendChild(tr);
@@ -516,20 +763,70 @@
         document.getElementById("testStatus").textContent = hasAnyWarn ? "⚠️ 触发越限告警" : "全部指标正常";
       } else {
         const json = JSON.parse(payload);
+        let hasAnyWarn = false;
         currentFields.forEach(f => {
-          const val = json[f.id] !== undefined ? json[f.id] : "-";
-          const isWarn = f.warnMax != null && val > f.warnMax;
+          const path = f.jsonPath || f.id;
+          const raw = resolveJsonValue(json, path);
+          if (raw === undefined || raw === null) {
+            const tr = document.createElement("tr");
+            tr.innerHTML = `
+              <td>${escapeHtml(f.name)}</td>
+              <td class="val-cell" style="color: var(--text-muted);">-</td>
+              <td><span class="ok-badge">缺失</span></td>
+            `;
+            resultBody.appendChild(tr);
+            return;
+          }
+
+          if (f.type === "json_string" || f.type === "ascii") {
+            const strVal = String(raw);
+            const tr = document.createElement("tr");
+            tr.innerHTML = `
+              <td>${escapeHtml(f.name)}</td>
+              <td class="val-cell">${escapeHtml(strVal)} ${escapeHtml(f.unit)}</td>
+              <td><span class="ok-badge">正常</span></td>
+            `;
+            resultBody.appendChild(tr);
+            return;
+          }
+
+          const numVal = Number(raw);
+          if (isNaN(numVal)) {
+            const tr = document.createElement("tr");
+            tr.innerHTML = `
+              <td>${escapeHtml(f.name)}</td>
+              <td class="val-cell">${escapeHtml(String(raw))} ${escapeHtml(f.unit)}</td>
+              <td><span class="ok-badge">正常</span></td>
+            `;
+            resultBody.appendChild(tr);
+            return;
+          }
+
+          const { numeric: scaledNum, display: scaledDisplay } = formatScaledNumeric(numVal, f.scale, f.type);
+          const isWarnMax = f.warnMax != null && scaledNum > f.warnMax;
+          let isBitmaskAlarm = false;
+          if (f.alarmBitmask != null && f.alarmBitmask > 0 && Number.isInteger(numVal)) {
+            if (((numVal >>> 0) & (f.alarmBitmask >>> 0)) !== 0) {
+              isBitmaskAlarm = true;
+            }
+          }
+          const isWarn = isWarnMax || isBitmaskAlarm;
+          if (isWarn) hasAnyWarn = true;
+
           const tr = document.createElement("tr");
           tr.innerHTML = `
-            <td>${f.name}</td>
-            <td class="val-cell">${val} ${f.unit}</td>
-            <td>${isWarn ? '<span class="warn-badge">⚠️ 超限</span>' : '<span class="ok-badge">正常</span>'}</td>
+            <td>${escapeHtml(f.name)}</td>
+            <td class="val-cell" style="color: ${isWarn ? '#DC2626' : '#0F172A'}">${escapeHtml(scaledDisplay)} ${escapeHtml(f.unit)}</td>
+            <td>${isWarn ? `<span class="warn-badge">⚠️ 超过上限 ${escapeHtml(f.warnMax)}</span>` : '<span class="ok-badge">正常</span>'}</td>
           `;
           resultBody.appendChild(tr);
         });
+
+        document.getElementById("testStatus").className = hasAnyWarn ? "warn-badge" : "ok-badge";
+        document.getElementById("testStatus").textContent = hasAnyWarn ? "⚠️ 触发越限告警" : "全部指标正常";
       }
     } catch (e) {
-      resultBody.innerHTML = `<tr><td colspan="3" style="color: var(--danger); padding: 10px;">解析失败: ${e.message}</td></tr>`;
+      resultBody.innerHTML = `<tr><td colspan="3" style="color: var(--danger); padding: 10px;">解析失败: ${escapeHtml(e.message)}</td></tr>`;
       document.getElementById("testStatus").className = "warn-badge";
       document.getElementById("testStatus").textContent = "解析失败";
     }
@@ -537,26 +834,27 @@
 
   function exportJson() {
     const obj = getProtocolObject();
-    const str = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify(obj, null, 2));
     downloadFile(JSON.stringify(obj, null, 2), (obj.name || "protocol") + ".tsl.json", "application/json");
   }
 
   // 一键导出嵌入式 C 紧凑结构体头文件 (.h)
   function exportCHeader() {
     const proto = getProtocolObject();
-    const cleanId = (proto.name || "protocol").replace(/[^a-zA-Z0-9_]/g, "_").toUpperCase();
-    const structName = cleanId.charAt(0).toUpperCase() + cleanId.slice(1).toLowerCase() + "Packet_t";
+    const baseName = sanitizeIdentifier(proto.name, "tsl_protocol");
+    const upperId = baseName.toUpperCase();
+    const lowerId = baseName.toLowerCase();
+    const structName = baseName.charAt(0).toUpperCase() + baseName.slice(1) + "Packet_t";
 
     let cContent = `/**
- * @file ${cleanId.toLowerCase()}_model.h
+ * @file ${lowerId}_model.h
  * @brief Auto-generated by MQTT Assistant TSL Studio
  * @note Protocol: ${proto.name} (Format: ${proto.format})
  *       Topic: ${proto.matchTopic}
  *       Generated: ${new Date().toISOString()}
  */
 
-#ifndef ${cleanId}_MODEL_H_
-#define ${cleanId}_MODEL_H_
+#ifndef ${upperId}_MODEL_H_
+#define ${upperId}_MODEL_H_
 
 #include <stdint.h>
 #include <stdbool.h>
@@ -569,7 +867,21 @@
 typedef struct {
 `;
 
-    currentFields.forEach(f => {
+    const hexFields = currentFields
+      .filter(f => f.type !== "json_number" && f.type !== "json_string")
+      .map((f, idx) => ({ field: f, idx }))
+      .sort((a, b) => {
+        const oa = parseInt(a.field.offset, 10) || 0;
+        const ob = parseInt(b.field.offset, 10) || 0;
+        return oa !== ob ? oa - ob : a.idx - b.idx;
+      });
+
+    let currentOffset = 0;
+    hexFields.forEach(({ field: f }) => {
+      const offset = Math.max(0, parseInt(f.offset, 10) || 0);
+      const byteSize = getFieldByteLength(f) || 1;
+      const safeId = sanitizeIdentifier(f.id, "field_" + offset);
+
       let cType = "uint8_t";
       if (f.type === "int8") cType = "int8_t";
       else if (f.type === "uint16_be" || f.type === "uint16_le") cType = "uint16_t";
@@ -577,111 +889,175 @@ typedef struct {
       else if (f.type === "uint32_be" || f.type === "uint32_le") cType = "uint32_t";
       else if (f.type === "int32_be" || f.type === "int32_le") cType = "int32_t";
       else if (f.type === "float32_be" || f.type === "float32_le") cType = "float";
-      else if (f.type === "ascii") cType = `char[${f.length}]`;
+      else if (f.type === "ascii") cType = "char";
 
       const commentParts = [];
-      if (f.name) commentParts.push(f.name);
-      if (f.unit) commentParts.push(`单位: ${f.unit}`);
+      if (f.name) commentParts.push(String(f.name).replace(/\*\//g, "* /"));
+      if (f.unit) commentParts.push(`单位: ${String(f.unit).replace(/\*\//g, "* /")}`);
       if (f.scale && f.scale !== 1) commentParts.push(`缩放: x${f.scale}`);
       if (f.warnMax != null) commentParts.push(`上限告警: ${f.warnMax}`);
       if (f.alarmBitmask != null) commentParts.push(`掩码告警: 0x${f.alarmBitmask.toString(16).toUpperCase()}`);
-
       const comment = commentParts.length > 0 ? ` /* ${commentParts.join(", ")} */` : "";
-      cContent += `    ${cType.padEnd(12)} ${f.id};${comment}\n`;
+
+      if (offset > currentOffset) {
+        const gap = offset - currentOffset;
+        cContent += `    uint8_t      _reserved_${currentOffset}[${gap}]; /* padding bytes ${currentOffset}..${offset - 1} */\n`;
+        currentOffset = offset;
+      } else if (offset < currentOffset) {
+        const decl = f.type === "ascii" ? `${cType} ${safeId}[${byteSize}]` : `${cType} ${safeId}`;
+        cContent += `    /* [WARNING] Overlapping field at offset ${offset} (expected >= ${currentOffset}): ${decl};${comment} */\n`;
+        currentOffset = Math.max(currentOffset, offset + byteSize);
+        return;
+      }
+
+      if (f.type === "ascii") {
+        cContent += `    ${"char".padEnd(12)} ${safeId}[${byteSize}];${comment}\n`;
+      } else {
+        cContent += `    ${cType.padEnd(12)} ${safeId};${comment}\n`;
+      }
+      currentOffset += byteSize;
     });
 
     cContent += `} ${structName};
 
 #pragma pack(pop)
 
-#endif /* ${cleanId}_MODEL_H_ */
+#endif /* ${upperId}_MODEL_H_ */
 `;
 
-    downloadFile(cContent, `${cleanId.toLowerCase()}_model.h`, "text/x-c");
+    downloadFile(cContent, `${lowerId}_model.h`, "text/x-c");
   }
 
   // 一键导出 Python 解码器脚本 (.py)
   function exportPythonScript() {
     const proto = getProtocolObject();
-    const cleanId = (proto.name || "protocol").replace(/[^a-zA-Z0-9_]/g, "_").toLowerCase();
+    const cleanId = sanitizeIdentifier(proto.name, "tsl_protocol").toLowerCase();
+    const safeDocName = String(proto.name || "").replace(/\\/g, "\\\\").replace(/"""/g, '\\"\\"\\"');
+    const safeDocTopic = String(proto.matchTopic || "").replace(/\\/g, "\\\\").replace(/"""/g, '\\"\\"\\"');
+    const samplePayloadRaw = document.getElementById("testPayload") ? document.getElementById("testPayload").value.trim() : "";
 
     let pyContent = `# -*- coding: utf-8 -*-
 """
 Auto-generated by MQTT Assistant TSL Studio
-Protocol: ${proto.name} (Format: ${proto.format})
-Topic Pattern: ${proto.matchTopic}
+Protocol: ${safeDocName} (Format: ${proto.format})
+Topic Pattern: ${safeDocTopic}
 Generated: ${new Date().toISOString()}
 """
 
+import json
 import struct
 from typing import Dict, Any
 
 def parse_${cleanId}_packet(payload: bytes) -> Dict[str, Any]:
     """
-    解析 ${proto.name} 现场报文
+    解析 ${safeDocName} 现场报文
     :param payload: 接收到的原始字节数组 (bytes)
     :return: 包含各物理量实际数值与告警状态的字典
     """
-    results = {}
+    results: Dict[str, Any] = {}
 `;
 
     if (proto.format === "JSON") {
-      pyContent += `    import json
-    data = json.loads(payload.decode('utf-8'))
-`;
+      pyContent += `    data = json.loads(payload.decode('utf-8'))\n`;
       currentFields.forEach(f => {
-        pyContent += `    results['${f.id}'] = data.get('${f.id}')\n`;
+        const keyLit = JSON.stringify(String(f.id || "field"));
+        const commentName = String(f.name || f.id || "").replace(/[\r\n]+/g, " ");
+        pyContent += `    # ${commentName}\n`;
+        pyContent += `    raw_val = data.get(${keyLit})\n`;
+        if (f.type === "json_string" || f.type === "ascii") {
+          pyContent += `    if raw_val is not None:\n`;
+          pyContent += `        results[${keyLit}] = str(raw_val)\n`;
+        } else {
+          const scaleNum = (f.scale !== undefined && f.scale !== null && !isNaN(f.scale)) ? Number(f.scale) : 1;
+          const expr = scaleNum !== 1 ? `round(float(raw_val) * ${scaleNum}, 4)` : `raw_val`;
+          pyContent += `    if isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool):\n`;
+          pyContent += `        val = ${expr}\n`;
+          pyContent += `        results[${keyLit}] = val\n`;
+          if (f.warnMax != null) {
+            const warnKeyLit = JSON.stringify(String(f.id || "field") + "_warn");
+            pyContent += `        if val > ${Number(f.warnMax)}:\n`;
+            pyContent += `            results[${warnKeyLit}] = "Exceeds max limit ${Number(f.warnMax)}"\n`;
+          }
+        }
       });
     } else {
       currentFields.forEach(f => {
+        if (f.type === "json_number" || f.type === "json_string") return;
+        const offset = Math.max(0, parseInt(f.offset, 10) || 0);
+        const reqLen = getFieldByteLength(f) || 1;
+        const endian = String(f.type).endsWith("_le") ? "<" : ">";
         let unpackCode = "";
-        let endian = f.type.endsWith("_le") ? "<" : ">";
         if (f.type === "uint8") {
-          unpackCode = `payload[${f.offset}]`;
+          unpackCode = `payload[${offset}]`;
         } else if (f.type === "int8") {
-          unpackCode = `struct.unpack('b', payload[${f.offset}:${f.offset + 1}])[0]`;
-        } else if (f.type.startsWith("uint16")) {
-          unpackCode = `struct.unpack('${endian}H', payload[${f.offset}:${f.offset + 2}])[0]`;
-        } else if (f.type.startsWith("int16")) {
-          unpackCode = `struct.unpack('${endian}h', payload[${f.offset}:${f.offset + 2}])[0]`;
-        } else if (f.type.startsWith("uint32")) {
-          unpackCode = `struct.unpack('${endian}I', payload[${f.offset}:${f.offset + 4}])[0]`;
-        } else if (f.type.startsWith("int32")) {
-          unpackCode = `struct.unpack('${endian}i', payload[${f.offset}:${f.offset + 4}])[0]`;
-        } else if (f.type.startsWith("float32")) {
-          unpackCode = `struct.unpack('${endian}f', payload[${f.offset}:${f.offset + 4}])[0]`;
+          unpackCode = `struct.unpack('b', payload[${offset}:${offset + 1}])[0]`;
+        } else if (String(f.type).startsWith("uint16")) {
+          unpackCode = `struct.unpack('${endian}H', payload[${offset}:${offset + 2}])[0]`;
+        } else if (String(f.type).startsWith("int16")) {
+          unpackCode = `struct.unpack('${endian}h', payload[${offset}:${offset + 2}])[0]`;
+        } else if (String(f.type).startsWith("uint32")) {
+          unpackCode = `struct.unpack('${endian}I', payload[${offset}:${offset + 4}])[0]`;
+        } else if (String(f.type).startsWith("int32")) {
+          unpackCode = `struct.unpack('${endian}i', payload[${offset}:${offset + 4}])[0]`;
+        } else if (String(f.type).startsWith("float32")) {
+          unpackCode = `struct.unpack('${endian}f', payload[${offset}:${offset + 4}])[0]`;
         } else if (f.type === "ascii") {
-          unpackCode = `payload[${f.offset}:${f.offset + f.length}].decode('ascii', errors='ignore').strip()`;
+          unpackCode = `payload[${offset}:${offset + reqLen}].decode('ascii', errors='ignore').rstrip('\\x00')`;
         } else {
-          unpackCode = `payload[${f.offset}]`;
+          unpackCode = `payload[${offset}]`;
         }
 
-        const scaleStr = (f.scale && f.scale !== 1) ? ` * ${f.scale}` : "";
-        const roundStr = f.scale && f.scale < 1 ? `round(${unpackCode}${scaleStr}, 2)` : `${unpackCode}${scaleStr}`;
-        pyContent += `    # ${f.name} (${f.unit || '无单位'})\n`;
-        pyContent += `    if len(payload) >= ${f.offset + (f.length || 1)}:\n`;
-        pyContent += `        val = ${roundStr}\n`;
-        pyContent += `        results['${f.id}'] = val\n`;
-        if (f.warnMax != null) {
-          pyContent += `        if val > ${f.warnMax}:\n`;
-          pyContent += `            results['${f.id}_warn'] = f"Exceeds max limit ${f.warnMax}"\n`;
-        }
-        if (f.alarmBitmask != null) {
-          pyContent += `        if (int(val) & 0x${f.alarmBitmask.toString(16).toUpperCase()}) != 0:\n`;
-          pyContent += `            results['${f.id}_alarm'] = "Bitmask alert (0x${f.alarmBitmask.toString(16).toUpperCase()})"\n`;
+        const keyLit = JSON.stringify(String(f.id || "field"));
+        const commentName = String(f.name || f.id || "").replace(/[\r\n]+/g, " ");
+        const commentUnit = String(f.unit || "无单位").replace(/[\r\n]+/g, " ");
+        pyContent += `    # ${commentName} (${commentUnit})\n`;
+        pyContent += `    if len(payload) >= ${offset + reqLen}:\n`;
+        if (f.type === "ascii") {
+          pyContent += `        results[${keyLit}] = ${unpackCode}\n`;
+        } else {
+          const scaleNum = (f.scale !== undefined && f.scale !== null && !isNaN(f.scale)) ? Number(f.scale) : 1;
+          const valExpr = scaleNum !== 1
+            ? (Math.abs(scaleNum) < 1 || String(f.type).startsWith("float") ? `round(raw_val * ${scaleNum}, 4)` : `raw_val * ${scaleNum}`)
+            : `raw_val`;
+          pyContent += `        raw_val = ${unpackCode}\n`;
+          pyContent += `        val = ${valExpr}\n`;
+          pyContent += `        results[${keyLit}] = val\n`;
+          if (f.warnMax != null) {
+            const warnKeyLit = JSON.stringify(String(f.id || "field") + "_warn");
+            pyContent += `        if val > ${Number(f.warnMax)}:\n`;
+            pyContent += `            results[${warnKeyLit}] = "Exceeds max limit ${Number(f.warnMax)}"\n`;
+          }
+          if (f.alarmBitmask != null && !String(f.type).startsWith("float")) {
+            const alarmKeyLit = JSON.stringify(String(f.id || "field") + "_alarm");
+            const maskHex = (f.alarmBitmask >>> 0).toString(16).toUpperCase();
+            pyContent += `        if (int(raw_val) & 0x${maskHex}) != 0:\n`;
+            pyContent += `            results[${alarmKeyLit}] = "Bitmask alert (0x${maskHex})"\n`;
+          }
         }
       });
     }
 
-    pyContent += `    return results
+    if (proto.format === "JSON") {
+      const jsonSample = samplePayloadRaw || '{"temperature": 26.5, "humidity": 68}';
+      pyContent += `    return results
 
 if __name__ == '__main__':
-    # 示例报文快速自测
-    sample_hex = "${document.getElementById ? 'AA 55 01 02 78 8C 5A 01 6D' : ''}"
-    raw_bytes = bytes.fromhex(sample_hex.replace(' ', ''))
+    sample_json = ${JSON.stringify(jsonSample)}
+    parsed = parse_${cleanId}_packet(sample_json.encode('utf-8'))
+    print("Decoded Results:", parsed)
+`;
+    } else {
+      const hexSample = (samplePayloadRaw || "AA 55 01 02 78 8C 5A 01 6D").replace(/0x/gi, "").replace(/[\s\-,]/g, "");
+      const safeHexSample = /^[0-9a-fA-F]+$/.test(hexSample) && hexSample.length % 2 === 0 ? hexSample : "AA550102788C5A016D";
+      pyContent += `    return results
+
+if __name__ == '__main__':
+    sample_hex = ${JSON.stringify(safeHexSample)}
+    raw_bytes = bytes.fromhex(sample_hex)
     parsed = parse_${cleanId}_packet(raw_bytes)
     print("Decoded Results:", parsed)
 `;
+    }
 
     downloadFile(pyContent, `${cleanId}_decoder.py`, "text/x-python");
   }
@@ -698,22 +1074,110 @@ if __name__ == '__main__':
     URL.revokeObjectURL(url);
   }
 
-  function showQrModal() {
-    const modal = document.getElementById("qrcode-modal");
-    const container = document.getElementById("qrcode");
-    container.innerHTML = "";
-    const jsonStr = JSON.stringify(getProtocolObject());
-    new QRCode(container, {
-      text: jsonStr,
-      width: 220,
-      height: 220,
-      correctLevel: QRCode.CorrectLevel.M
-    });
-    modal.style.display = "flex";
+  function copyToClipboard(text, successMsg) {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      navigator.clipboard.writeText(text).then(() => {
+        alert(successMsg);
+      }).catch(() => {
+        fallbackCopyText(text, successMsg);
+      });
+    } else {
+      fallbackCopyText(text, successMsg);
+    }
   }
 
-  function closeQrModal() {
-    document.getElementById("qrcode-modal").style.display = "none";
+  function fallbackCopyText(text, successMsg) {
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.left = "-9999px";
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand("copy");
+      ta.remove();
+      if (ok) {
+        alert(successMsg);
+      } else {
+        alert("复制失败，请手动全选文本框内容复制。");
+      }
+    } catch (_) {
+      alert("复制失败，请手动全选文本框内容复制。");
+    }
+  }
+
+  async function generateProtocolToken(jsonStr) {
+    if (typeof CompressionStream === "undefined") {
+      return null;
+    }
+    const stream = new Blob([new TextEncoder().encode(jsonStr)])
+      .stream()
+      .pipeThrough(new CompressionStream("gzip"));
+    const compressedBuffer = await new Response(stream).arrayBuffer();
+    const bytes = new Uint8Array(compressedBuffer);
+    let binary = "";
+    const chunkSize = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunkSize) {
+      binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize));
+    }
+    return "#MQTT-PROTO#:" + btoa(binary);
+  }
+
+  async function openShareModal() {
+    const modal = document.getElementById("share-modal");
+    const statusEl = document.getElementById("shareTokenStatus");
+    const tokenEl = document.getElementById("shareTokenText");
+    const jsonEl = document.getElementById("shareJsonText");
+
+    const obj = getProtocolObject();
+    const compactJson = JSON.stringify(obj);
+    const prettyJson = JSON.stringify(obj, null, 2);
+
+    jsonEl.value = prettyJson;
+    tokenEl.value = "正在离线压缩生成...";
+    statusEl.className = "share-status";
+    statusEl.textContent = "正在生成离线压缩协议口令...";
+    modal.style.display = "flex";
+
+    try {
+      const token = await generateProtocolToken(compactJson);
+      if (token) {
+        tokenEl.value = token;
+        statusEl.className = "share-status";
+        statusEl.textContent = `✅ 已离线生成压缩协议口令 (${token.length} 字符，可直接导入 Android 端)`;
+      } else {
+        tokenEl.value = compactJson;
+        statusEl.className = "share-status fallback";
+        statusEl.textContent = "⚠️ 当前环境不支持 CompressionStream('gzip')，已自动回退为标准 TSL JSON（Android 端同样支持粘贴导入）";
+      }
+    } catch (err) {
+      tokenEl.value = compactJson;
+      statusEl.className = "share-status fallback";
+      statusEl.textContent = "⚠️ GZIP 压缩不可用，已回退为标准 TSL JSON（Android 端同样支持粘贴导入）";
+    }
+  }
+
+  function closeShareModal(e) {
+    if (e && e.target !== document.getElementById("share-modal")) return;
+    document.getElementById("share-modal").style.display = "none";
+  }
+
+  function copyShareToken() {
+    const val = document.getElementById("shareTokenText").value;
+    if (!val) return;
+    copyToClipboard(
+      val,
+      "✅ 已复制协议口令！\n\n请在手机端进入：AI 分析 -> 协议工程库 -> 粘贴协议口令或 JSON 导入。"
+    );
+  }
+
+  function copyShareJson() {
+    const val = document.getElementById("shareJsonText").value;
+    if (!val) return;
+    copyToClipboard(
+      val,
+      "✅ 已复制标准 TSL JSON！\n\n请在手机端进入：AI 分析 -> 协议工程库 -> 粘贴协议口令或 JSON 导入。"
+    );
   }
 
   // AI 逆向助手弹窗控制
@@ -728,11 +1192,10 @@ if __name__ == '__main__':
 
   function copyPrompt() {
     const text = document.getElementById("promptText").textContent;
-    navigator.clipboard.writeText(text).then(() => {
-      alert("✅ 标准 Prompt 已成功复制到剪贴板！\n\n请直接打开 Kimi / Gemini / DeepSeek 网页或客户端，粘贴提示词并拖入您的协议手册即可。");
-    }).catch(err => {
-      alert("复制失败，请手动全选复制。");
-    });
+    copyToClipboard(
+      text,
+      "✅ 标准 Prompt 已成功复制到剪贴板！\n\n请直接打开 Kimi / Gemini / DeepSeek 网页或客户端，粘贴提示词并拖入您的协议手册即可。"
+    );
   }
 
   function importAiJson() {
@@ -752,8 +1215,9 @@ if __name__ == '__main__':
         throw new Error("JSON 格式不符：缺少 fields 字段列表");
       }
 
+      const fmt = String(obj.format || "HEX").toUpperCase() === "JSON" ? "JSON" : "HEX";
       document.getElementById("protoName").value = obj.name || "AI 导入协议";
-      document.getElementById("protoFormat").value = obj.format || "HEX";
+      document.getElementById("protoFormat").value = fmt;
       document.getElementById("protoTopic").value = obj.matchTopic || "+/+/vital";
 
       currentFields = obj.fields.map(f => {
@@ -768,9 +1232,10 @@ if __name__ == '__main__':
           id: f.identifier || f.id || "metric",
           offset: f.offset || 0,
           length: f.length || 1,
-          type: f.type || "uint8",
+          type: f.type || (fmt === "JSON" ? "json_number" : "uint8"),
           scale: f.scale !== undefined ? f.scale : 1,
           unit: f.unit || "",
+          jsonPath: f.jsonPath || "",
           warnMax: f.warnMax !== undefined ? f.warnMax : null,
           alarmBitmask: mask
         };
@@ -779,12 +1244,15 @@ if __name__ == '__main__':
       renderFields();
       document.getElementById("ai-modal").style.display = "none";
       document.getElementById("aiJsonInput").value = "";
-      alert(`🎉 成功载入协议【${obj.name || "AI 逆向协议"}】，共解析出 ${currentFields.length} 个物理量指标！\n可在右侧贴入 Hex 报文验证解析结果。`);
+      alert(`🎉 成功载入协议【${obj.name || "AI 逆向协议"}】，共解析出 ${currentFields.length} 个物理量指标！\n可在右侧贴入报文验证解析结果。`);
       runTest();
     } catch (e) {
       alert("解析失败，请确保粘贴的是合规的标准 JSON：\n" + e.message);
     }
   }
+
+  document.getElementById("protoName").addEventListener("input", updateJsonPreview);
+  document.getElementById("protoTopic").addEventListener("input", updateJsonPreview);
 
   // 初始化
   loadTemplate('vital');

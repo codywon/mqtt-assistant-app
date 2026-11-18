@@ -23,13 +23,33 @@ android {
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
 
+  val envKeystorePath = System.getenv("KEYSTORE_FILE")?.takeIf { it.isNotBlank() }
+    ?: System.getenv("KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
+  val envStorePassword = System.getenv("KEYSTORE_PASSWORD")?.takeIf { it.isNotBlank() }
+    ?: System.getenv("STORE_PASSWORD")?.takeIf { it.isNotBlank() }
+  val envKeyAlias = System.getenv("KEY_ALIAS")?.takeIf { it.isNotBlank() }
+  val envKeyPassword = System.getenv("KEY_PASSWORD")?.takeIf { it.isNotBlank() }
+
+  val envKeystoreFile = envKeystorePath?.let { path ->
+    file(path).takeIf { it.exists() } ?: rootProject.file(path)
+  }
+  val localFallbackKeystore = rootProject.file("mqtt-assistant-key.jks")
+  val hasEnvSigning = envKeystoreFile != null && envKeystoreFile.exists() &&
+    envStorePassword != null && envKeyAlias != null && envKeyPassword != null
+  val keystoreFile = when {
+    hasEnvSigning -> envKeystoreFile
+    envKeystoreFile == null && localFallbackKeystore.exists() -> localFallbackKeystore
+    else -> null
+  }
+
   signingConfigs {
-    create("appRelease") {
-      val keystorePath = System.getenv("KEYSTORE_PATH") ?: "${rootDir}/mqtt-assistant-key.jks"
-      storeFile = file(keystorePath)
-      storePassword = System.getenv("STORE_PASSWORD") ?: "mqttassistant"
-      keyAlias = System.getenv("KEY_ALIAS") ?: "mqttassistant"
-      keyPassword = System.getenv("KEY_PASSWORD") ?: "mqttassistant"
+    if (keystoreFile != null && keystoreFile.exists()) {
+      create("appRelease") {
+        storeFile = keystoreFile
+        storePassword = if (hasEnvSigning) envStorePassword else "mqttassistant"
+        keyAlias = if (hasEnvSigning) envKeyAlias else "mqttassistant"
+        keyPassword = if (hasEnvSigning) envKeyPassword else "mqttassistant"
+      }
     }
   }
 
@@ -38,10 +58,10 @@ android {
       isCrunchPngs = false
       isMinifyEnabled = false
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-      signingConfig = signingConfigs.getByName("appRelease")
+      signingConfig = signingConfigs.findByName("appRelease")
     }
     debug {
-      signingConfig = signingConfigs.getByName("appRelease")
+      signingConfig = signingConfigs.findByName("appRelease") ?: signingConfigs.getByName("debug")
     }
   }
   compileOptions {

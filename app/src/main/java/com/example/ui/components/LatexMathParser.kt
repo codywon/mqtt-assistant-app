@@ -56,12 +56,18 @@ object LatexMathParser {
             }
 
             // 检查行内公式 $...$
-            if (char == '$') {
-                // 确保不是单独的货币符号（检查是否有同行成对闭合的 $）
+            if (char == '$' && !isNonMathDollarToken(rawText, index)) {
+                // 确保不是单独的货币符号或系统主题（检查同行成对闭合的合法 $）
                 var endIdx = -1
                 var scanIdx = index + 1
                 while (scanIdx < length && rawText[scanIdx] != '\n') {
                     if (rawText[scanIdx] == '$' && rawText[scanIdx - 1] != '\\') {
+                        // 遇到 $SYS/ 或 ${...} 或紧跟数字的货币符 ($10) 时，不能作为前面公式的闭合符
+                        if (isNonMathDollarToken(rawText, scanIdx) ||
+                            (scanIdx + 1 < length && rawText[scanIdx + 1] in '0'..'9')
+                        ) {
+                            break
+                        }
                         endIdx = scanIdx
                         break
                     }
@@ -70,15 +76,52 @@ object LatexMathParser {
 
                 if (endIdx != -1 && endIdx > index + 1) {
                     val formula = rawText.substring(index + 1, endIdx).trim()
-                    renderFormulaToBuilder(formula, builder, isUser, isBlock = false)
-                    index = endIdx + 1
-                    continue
+                    if (formula.isNotEmpty()) {
+                        renderFormulaToBuilder(formula, builder, isUser, isBlock = false)
+                        index = endIdx + 1
+                        continue
+                    }
                 }
             }
 
             builder.append(char)
             index++
         }
+    }
+
+    /**
+     * 判断位于 dollarIndex 的 '$' 是否属于 MQTT 系统主题（如 $SYS/brokers/...）、
+     * 模板变量宏（如 ${timestamp}）或标识符内嵌 '$'，从而避免被误判为 LaTeX 行内公式界定符。
+     */
+    private fun isNonMathDollarToken(text: String, dollarIndex: Int): Boolean {
+        val len = text.length
+        if (dollarIndex + 1 >= len) return true
+
+        // 1. 若紧邻前方是 '/'、'_' 或 ASCII 字母数字（如 topic/$SYS 或 foo$bar），不是公式起点
+        if (dollarIndex > 0) {
+            val prev = text[dollarIndex - 1]
+            if (prev == '/' || prev == '_' || prev in 'a'..'z' || prev in 'A'..'Z' || prev in '0'..'9') {
+                return true
+            }
+        }
+
+        val nextChar = text[dollarIndex + 1]
+        // 2. 变量宏 ${...}
+        if (nextChar == '{') return true
+
+        // 3. MQTT 系统主题前缀：$SYS/... 或任意 2+ 个大写字母/数字/下划线后紧跟 '/'（如 $SYS/, $SHARE/, $LOCAL/）
+        if (text.startsWith("SYS/", dollarIndex + 1)) return true
+        if (nextChar in 'A'..'Z') {
+            var p = dollarIndex + 1
+            while (p < len && (text[p] in 'A'..'Z' || text[p] in '0'..'9' || text[p] == '_')) {
+                p++
+            }
+            if (p - (dollarIndex + 1) >= 2 && p < len && text[p] == '/') {
+                return true
+            }
+        }
+
+        return false
     }
 
     /**
@@ -495,7 +538,7 @@ object LatexMathParser {
      * 辅助方法：将嵌套的简单 LaTeX 指令平滑转为 Unicode 纯文本
      */
     private fun cleanLatexCommandToUnicode(raw: String): String {
-        var s = raw
+        val s = raw
             .replace("\\times", " × ")
             .replace("\\div", " ÷ ")
             .replace("\\approx", " ≈ ")
@@ -505,15 +548,32 @@ object LatexMathParser {
             .replace("\\degree", "°")
             .replace("\\circ", "°")
 
-        // 去除 \text{...} 包裹
-        var braceIdx = s.indexOf("\\text{")
-        while (braceIdx != -1) {
-            val (textVal, nextIdx) = readBracedBlock(s, braceIdx + "\\text".length)
-            s = s.substring(0, braceIdx) + textVal + s.substring(nextIdx)
-            braceIdx = s.indexOf("\\text{")
+        if (!s.contains("\\text{")) {
+            return s.trim()
         }
 
-        return s.trim()
+        // 去除 \text{...} 包裹，使用严格单调前进游标确保无死循环风险
+        val sb = StringBuilder(s.length)
+        var cursor = 0
+        val len = s.length
+        while (cursor < len) {
+            val braceIdx = s.indexOf("\\text{", cursor)
+            if (braceIdx == -1) {
+                sb.append(s, cursor, len)
+                break
+            }
+            sb.append(s, cursor, braceIdx)
+            val (textVal, nextIdx) = readBracedBlock(s, braceIdx + "\\text".length)
+            val innerClean = if (textVal.contains("\\text{") && textVal.length < len) {
+                cleanLatexCommandToUnicode(textVal)
+            } else {
+                textVal
+            }
+            sb.append(innerClean)
+            cursor = maxOf(nextIdx, braceIdx + "\\text{".length)
+        }
+
+        return sb.toString().trim()
     }
 
     /**

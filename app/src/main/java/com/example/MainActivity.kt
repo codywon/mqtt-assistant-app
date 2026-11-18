@@ -112,7 +112,8 @@ fun MqttAssistantApp(
 ) {
     val navController = rememberNavController()
     val navBackStackEntry by navController.currentBackStackEntryAsState()
-    val currentRoute = navBackStackEntry?.destination?.route ?: AppScreen.LiveLogs.route
+    val backStackRoute = navBackStackEntry?.destination?.route
+    val currentRoute = backStackRoute ?: AppScreen.LiveLogs.route
     val currentScreen = AppScreen.values().find { it.route == currentRoute } ?: AppScreen.LiveLogs
 
     val serverConfig by viewModel.serverConfig.collectAsState()
@@ -121,15 +122,29 @@ fun MqttAssistantApp(
     val vmScreen by viewModel.currentScreen.collectAsState()
     val snackbarHostState = remember { SnackbarHostState() }
 
+    // Sync NavController route changes (e.g. back gesture, popBackStack) back to ViewModel
+    LaunchedEffect(backStackRoute) {
+        if (backStackRoute != null && currentScreen != vmScreen) {
+            viewModel.navigateTo(currentScreen)
+        }
+    }
+
     // Sync ViewModel navigation requests with NavController
     LaunchedEffect(vmScreen) {
-        if (vmScreen.route != currentRoute) {
-            navController.navigate(vmScreen.route) {
-                popUpTo(navController.graph.findStartDestination().id) {
-                    saveState = true
+        val activeRoute = navController.currentBackStackEntry?.destination?.route
+        if (activeRoute != null && vmScreen.route != activeRoute) {
+            if (vmScreen == AppScreen.AiChat) {
+                navController.navigate(AppScreen.AiChat.route) {
+                    launchSingleTop = true
                 }
-                launchSingleTop = true
-                restoreState = true
+            } else {
+                navController.navigate(vmScreen.route) {
+                    popUpTo(navController.graph.findStartDestination().id) {
+                        saveState = true
+                    }
+                    launchSingleTop = true
+                    restoreState = true
+                }
             }
         }
     }
@@ -160,16 +175,19 @@ fun MqttAssistantApp(
                 AppTopBar(
                     isConnected = serverConfig.isConnected,
                     connectionState = connectionState,
-                    brokerHost = "${serverConfig.host}:${serverConfig.port}",
+                    brokerHost = if (serverConfig.host.isBlank()) "未配置节点" else "${serverConfig.host}:${serverConfig.port}",
                     reconnectCountdown = reconnectCountdown,
                     onBadgeClick = {
                         viewModel.toggleConnection()
                     },
                     onOpenAiChat = {
-                        navController.navigate(AppScreen.AiChat.route)
+                        viewModel.navigateTo(AppScreen.AiChat)
+                        navController.navigate(AppScreen.AiChat.route) {
+                            launchSingleTop = true
+                        }
                     },
                     onSwitchBroker = {
-                        navController.navigate(AppScreen.AiChat.route)
+                        viewModel.navigateTo(AppScreen.Settings)
                     }
                 )
             }
@@ -311,7 +329,10 @@ fun MqttAssistantApp(
                 AiChatScreen(
                     viewModel = viewModel,
                     onBack = {
-                        navController.popBackStack()
+                        val popped = navController.popBackStack()
+                        val destRoute = if (popped) navController.currentBackStackEntry?.destination?.route else null
+                        val destScreen = AppScreen.values().find { it.route == destRoute } ?: AppScreen.LiveLogs
+                        viewModel.navigateTo(destScreen)
                     }
                 )
             }

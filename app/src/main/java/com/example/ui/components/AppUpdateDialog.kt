@@ -1,7 +1,5 @@
 package com.example.ui.components
 
-import android.content.Intent
-import android.net.Uri
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -512,8 +510,10 @@ fun AppUpdateDialog(
                         ) {
                             OutlinedButton(
                                 onClick = {
-                                    val browserIntent = Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/codywon/mqtt-assistant-app/releases"))
-                                    context.startActivity(browserIntent)
+                                    AppUpdateManager.openInBrowser(
+                                        context,
+                                        "https://github.com/codywon/mqtt-assistant-app/releases"
+                                    )
                                     onDismiss()
                                 },
                                 shape = RoundedCornerShape(10.dp),
