@@ -2189,6 +2189,14 @@ private fun AiPacketInspectorDialog(
                                 text = "正在匹配协议规则并解析报文...",
                                 style = TextStyle(fontSize = 12.5.sp, color = OnSurfaceVariantGray)
                             )
+                            if (thinkingText.isNotBlank()) {
+                                Text(
+                                    text = "思考中：" + thinkingText.takeLast(180),
+                                    style = TextStyle(fontSize = 11.sp, color = OutlineGray),
+                                    maxLines = 4,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
                     } else {
                         SelectionContainer {

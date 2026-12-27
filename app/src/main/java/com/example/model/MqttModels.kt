@@ -173,7 +173,7 @@ data class AiAgentConfig(
     val modelName: String = "deepseek-v4-flash",
     val customPrompt: String = "",
     val temperature: Double = 0.3,
-    val maxTokens: Int = 2048,
+    val maxTokens: Int = 8192,
     val contextWindow: Int = 1048576, // 1M
     val compactionThreshold: Double = 0.7
 )

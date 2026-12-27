@@ -3398,45 +3398,66 @@ class MqttAssistantViewModel(application: Application) : AndroidViewModel(applic
                 )
             )
 
-            aiAgentClient.chatStream(
-                config = cfg,
-                conversationHistory = tempHistory,
-                onChunk = onChunk@{ delta, isThinking ->
-                    if (inspectToken != packetInspectToken.get()) return@onChunk
-                    if (isThinking) {
-                        packetInspectionThinking.value += delta
-                    } else {
-                        packetInspectionResult.value += delta
-                    }
-                },
-                onToolAction = { _ -> },
-                onError = onError@{ err ->
-                    if (inspectToken != packetInspectToken.get()) return@onError
-                    packetInspectionResult.value = "AI 分析失败: $err"
-                    isPacketInspecting.value = false
-                },
-                onComplete = onComplete@{ finalAnswer, finalReasoning ->
-                    if (inspectToken != packetInspectToken.get()) return@onComplete
-                    if (packetInspectionResult.value.isBlank() && finalAnswer.isNotBlank()) {
-                        val cleaned = finalAnswer.trim()
-                        if (cleaned != "null") {
-                            packetInspectionResult.value = cleaned
+            try {
+                aiAgentClient.chatStream(
+                    config = cfg,
+                    conversationHistory = tempHistory,
+                    onChunk = onChunk@{ delta, isThinking ->
+                        if (inspectToken != packetInspectToken.get()) return@onChunk
+                        if (isThinking) {
+                            packetInspectionThinking.value += delta
+                        } else {
+                            packetInspectionResult.value += delta
                         }
-                    }
-                    if (packetInspectionThinking.value.isBlank() && finalReasoning.isNotBlank()) {
-                        val cleanedReasoning = finalReasoning.trim()
-                        if (cleanedReasoning != "null") {
-                            packetInspectionThinking.value = cleanedReasoning
+                    },
+                    onToolAction = { _ -> },
+                    onError = onError@{ err ->
+                        if (inspectToken != packetInspectToken.get()) return@onError
+                        packetInspectionResult.value = "AI 分析失败: $err"
+                        isPacketInspecting.value = false
+                    },
+                    onComplete = onComplete@{ finalAnswer, finalReasoning ->
+                        if (inspectToken != packetInspectToken.get()) return@onComplete
+                        if (packetInspectionResult.value.isBlank() && finalAnswer.isNotBlank()) {
+                            val cleaned = finalAnswer.trim()
+                            if (cleaned != "null") {
+                                packetInspectionResult.value = cleaned
+                            }
                         }
+                        if (packetInspectionThinking.value.isBlank() && finalReasoning.isNotBlank()) {
+                            val cleanedReasoning = finalReasoning.trim()
+                            if (cleanedReasoning != "null") {
+                                packetInspectionThinking.value = cleanedReasoning
+                            }
+                        }
+                        // 兑底：绝不允许弹窗以“一片空白”收尾
+                        if (packetInspectionResult.value.isBlank()) {
+                            val thinkingLen = packetInspectionThinking.value.trim().length
+                            packetInspectionResult.value = if (thinkingLen > 0) {
+                                "⚠️ 模型只输出了思考过程（$thinkingLen 字），未产出正文内容。通常是因为 max_tokens 被思考过程耗尽或被网关截断，请重试。"
+                            } else {
+                                "⚠️ 模型未返回任何内容（空响应），请检查网关日志或稍后重试。"
+                            }
+                        }
+                        isPacketInspecting.value = false
+                    },
+                    onStepStreamReset = onStepStreamReset@{
+                        if (inspectToken != packetInspectToken.get()) return@onStepStreamReset
+                        packetInspectionResult.value = ""
+                        packetInspectionThinking.value = ""
+                    }
+                )
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // 协程内任何意外异常都必须收敛状态，否则弹窗会永久卡在 loading
+                if (inspectToken == packetInspectToken.get()) {
+                    if (packetInspectionResult.value.isBlank()) {
+                        packetInspectionResult.value = "⚠️ AI 分析异常：${e.message ?: e.javaClass.simpleName}"
                     }
                     isPacketInspecting.value = false
-                },
-                onStepStreamReset = onStepStreamReset@{
-                    if (inspectToken != packetInspectToken.get()) return@onStepStreamReset
-                    packetInspectionResult.value = ""
-                    packetInspectionThinking.value = ""
                 }
-            )
+            }
         }
     }
 

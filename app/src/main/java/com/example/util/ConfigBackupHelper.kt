@@ -397,7 +397,7 @@ object ConfigBackupHelper {
                 modelName = a.optString("modelName", "deepseek-v4-flash"),
                 customPrompt = a.optString("customPrompt", ""),
                 temperature = a.optDouble("temperature", 0.3),
-                maxTokens = a.optInt("maxTokens", 2048),
+                maxTokens = a.optInt("maxTokens", 2048).coerceAtLeast(8192),
                 contextWindow = a.optInt("contextWindow", 1048576),
                 compactionThreshold = a.optDouble("compactionThreshold", 0.7)
             )

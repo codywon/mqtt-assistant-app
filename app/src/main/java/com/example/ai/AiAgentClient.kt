@@ -711,6 +711,12 @@ class AiAgentClient(
                 put("role", "assistant")
                 val cleanContent = currentStepContent.toString().trim()
                 put("content", if (cleanContent.isNotBlank() && cleanContent != "null") cleanContent else "")
+                // thinking 模式(deepseek 等)要求 assistant 消息必须回传 reasoning_content，否则 400
+                // 仅在本次确有思考输出时附带，避免非思考模型收到未知字段
+                val stepReasoning = currentStepReasoning.toString()
+                if (stepReasoning.isNotBlank()) {
+                    put("reasoning_content", stepReasoning)
+                }
                 if (useNativeTools) {
                     val callsArray = JSONArray()
                     for (t in toolCallsDetected) callsArray.put(t)

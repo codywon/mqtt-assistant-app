@@ -414,7 +414,12 @@ class MqttStorageRepository(context: Context) {
         }
         val customPrompt = dbHelper.loadSetting("ai_custom_prompt", "")
         val tempStr = dbHelper.loadSetting("ai_temperature", "0.3")
-        val maxTokensStr = dbHelper.loadSetting("ai_max_tokens", "2048")
+        val maxTokensStr = dbHelper.loadSetting("ai_max_tokens", "8192")
+        var maxTokensVal = maxTokensStr.toIntOrNull() ?: 8192
+        // 思考模型(reasoning)会先消耗大量 token，max_tokens 过小会导致正文 content 为空
+        if (maxTokensVal < 4096) {
+            maxTokensVal = 8192
+        }
         val contextWindowStr = dbHelper.loadSetting("ai_context_window", "1048576")
         var contextWindowVal = contextWindowStr.toIntOrNull() ?: 1048576
         if (contextWindowVal <= 32768) {
@@ -427,7 +432,7 @@ class MqttStorageRepository(context: Context) {
             modelName = modelName,
             customPrompt = customPrompt,
             temperature = tempStr.toDoubleOrNull() ?: 0.3,
-            maxTokens = maxTokensStr.toIntOrNull() ?: 2048,
+            maxTokens = maxTokensVal,
             contextWindow = contextWindowVal,
             compactionThreshold = thresholdStr.toDoubleOrNull() ?: 0.7
         )
